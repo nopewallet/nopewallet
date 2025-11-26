@@ -52,7 +52,7 @@ Nopewallet is designed as a modular, minimal, and fully client-side application:
   Export `localStorage` data into a password protected downloadable JSON file.  
   Import the `localStorage` data to recover your wallets.  
 
-- **Wallet Connection and Signing Messages:**
+- **Wallet Connection and Signing Messages:**  
   The connection module and signing custom message.
   Example JS file at `/public/examples/test-conn.html`  
   
