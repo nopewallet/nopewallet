@@ -62,15 +62,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-
-import {
-  registerCredential,
-  isWebAuthnSupported
-} from "@/lib/webauthnCrypto";
-import { authenticateWithBiometrics } from "@/lib/webauthnCrypto";
-import { CRED_ID_KEY, USER_HANDLE_KEY, MASTER_PASSWORD_STORAGE_KEY, MASTER_PASSWORD_IV_KEY } from "@/lib/webauthnCrypto";
-import { list } from "postcss";
-
+import { registerCredential, isWebAuthnSupported, authenticateWithBiometrics, CRED_ID_KEY, USER_HANDLE_KEY } from "@/lib/webauthnCrypto";
 
 type BalancesResponse = {
   [symbol: string]: {
@@ -85,8 +77,19 @@ interface WalletPageProps {
   mnemonic: string;
 }
 
+declare global {
+  interface Window {
+    nopewallet?: {
+      publicKey: string;
+      signMessage: (msg: string) => Promise<any>;
+      signTransaction: (tx: any) => Promise<any>;
+    };
+    Buffer?: typeof Buffer;
+  }
+}
+
 if (typeof window !== "undefined") {
-  (window as any).Buffer = Buffer;
+  window.Buffer = Buffer;
 }
 
 export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProps) {
@@ -118,11 +121,14 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   const [decryptedMnemonic, setDecryptedMnemonic] = useState<string | null>(null);
   const [showIntroState, setShowIntroState] = useState<boolean>(true);
   const [showIntro, setShowIntro] = useState(true);
-  const [supported, setSupported] = useState<boolean | null>(null);
   const [registered, setRegistered] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [forgot, setForgot] = useState(false);
+  const [showSignPanel, setShowSignPanel] = useState(false);
+  const [showConnectionPanel, setShowConnectionPanel] = useState(false);
+  const [connectionRequest, setConnectionRequest] = useState<{ event: MessageEvent } | null>(null);
+  const [currentAccIndex, setCurrentAccIndex] = useState(0);
 
   // Load accounts on mount
   useEffect(() => {
@@ -130,20 +136,29 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       const accs = await SecureWallet.listAccounts();
       console.log("Loaded accounts:", accs);
       setAccounts(accs);
+
+      // Try to get lastOpenedAccountId from localStorage first
+      let storedId = typeof window !== "undefined" ? localStorage.getItem("lastOpenedAccountId") : null;
+      let id = storedId && accs.includes(storedId)
+        ? storedId
+        : (lastOpenedAccountId && accs.includes(lastOpenedAccountId)
+            ? lastOpenedAccountId
+            : accs[0]);
+
       if (accs.length) {
-        // If lastOpenedAccountId is not set, use the first account
-        const id = lastOpenedAccountId != null && accs.includes(lastOpenedAccountId)
-          ? lastOpenedAccountId
-          : accs[0];
         setAccountId(id);
         setLastOpenedAccountId(id);
         setMode("unlock");
+        if (storedId !== id) {
+          localStorage.setItem("lastOpenedAccountId", id ?? "");
+        }
       } else {
         setAccountId(undefined);
         setLastOpenedAccountId(undefined);
         setMode("create");
       }
     })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Helper to refresh account list
@@ -297,7 +312,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     setLoading(false);
   }
 
-async function handleDeleteAccount(id: string) {
+  async function handleDeleteAccount(id: string) {
     if (!window.confirm("Delete this account? This cannot be undone.")) return;
     await SecureWallet.clearMnemonic(id);
     await refreshAccounts();
@@ -323,17 +338,16 @@ async function handleDeleteAccount(id: string) {
   async function handleUnlock() {
     setLoading(true);
     setError(null);
-    console.log("Last opened account ID:", lastOpenedAccountId);
-    if (lastOpenedAccountId === undefined) {
-      const accounts = await SecureWallet.listAccounts();
-      setLastOpenedAccountId(accounts[0]);
-    }
+    // Always get the latest lastOpenedAccountId from localStorage
+    const lastOpenedId = localStorage.getItem("lastOpenedAccountId") || lastOpenedAccountId;
+    console.log("Last opened account ID:", lastOpenedId);
+
     try {
       if (!masterPassword) {
         setError("Enter password.");
         return;
       }
-      const decrypted = await SecureWallet.loadMnemonic(lastOpenedAccountId, masterPassword);
+      const decrypted = await SecureWallet.loadMnemonic(lastOpenedId, masterPassword);
       setDecryptedMnemonic(decrypted);
       if (!decrypted) {
         setError("Invalid password or wallet not found.");
@@ -346,6 +360,54 @@ async function handleDeleteAccount(id: string) {
       setShowMnemonic(false);
       setError(null);
       setMnemonic("");
+
+      // Prepare signing functions
+      if (decrypted) {
+        // Derive Solana keypair for signing (as an example, you can adapt for other chains)
+        const solanaPath = "m/44'/501'/0'";
+        const seed = await bip39.mnemonicToSeed(decrypted);
+        const derivedSeed = derivePath(solanaPath, seed.toString("hex")).key;
+        const keypair = Keypair.fromSeed(derivedSeed);
+
+        // Expose to window for dapp compatibility
+        // Import nacl for signing
+        const nacl = await import("tweetnacl");
+        window.nopewallet = {
+          publicKey: keypair.publicKey.toBase58(),
+          signMessage: async (msg: string) => {
+            // Show sign panel for user confirmation
+            setShowSignPanel(true);
+            return new Promise((resolve, reject) => {
+              const handleSign = async () => {
+                try {
+                  const encoded = new TextEncoder().encode(msg);
+                  const signature = nacl.sign.detached(encoded, keypair.secretKey);
+                  setShowSignPanel(false);
+                  resolve(Buffer.from(signature).toString("base64"));
+                } catch (e) {
+                  setShowSignPanel(false);
+                  reject(e);
+                }
+              };
+              // Attach handlers to window for the panel to use
+              (window as any).__NOPEWALLET_SIGN_MESSAGE__ = handleSign;
+              (window as any).__NOPEWALLET_CANCEL_SIGN__ = () => {
+                setShowSignPanel(false);
+                reject(new Error("User rejected"));
+              };
+            });
+          },
+          signTransaction: async (tx: any) => {
+            // Implement transaction signing as needed
+            throw new Error("signTransaction not implemented");
+          },
+        };
+      }
+
+      // Update lastOpenedAccountId in state and localStorage
+      setLastOpenedAccountId(lastOpenedId);
+      localStorage.setItem("lastOpenedAccountId", lastOpenedId ?? "");
+
     } catch (e) {
       console.error(e);
       setError("Unlock failed.");
@@ -413,8 +475,202 @@ async function handleDeleteAccount(id: string) {
     setTimeout(() => setMessage(null), 10000);
   };
 
+  useEffect(() => {
+    let openerOrigin: string | null = null;
+
+    function handleMessage(ev: MessageEvent) {
+
+      if (!ev.data || ev.data.type !== "NOPE_REQUEST") return;
+
+      // Bind origin on first message
+      if (!openerOrigin) {
+        openerOrigin = ev.origin;
+      } else if (ev.origin !== openerOrigin) {
+        return;
+      }
+
+      const reply = (payload: any) => {
+        let targetOrigin = "*";
+        if (typeof openerOrigin === "string" && openerOrigin !== "null" && openerOrigin !== "") {
+          targetOrigin = openerOrigin;
+        } else if (typeof ev.origin === "string" && ev.origin !== "null" && ev.origin !== "") {
+          targetOrigin = ev.origin;
+        }
+        (ev.source as Window).postMessage(payload, targetOrigin);
+      };
+
+      // wallet locked
+      if (!decryptedMnemonic) {
+        reply({ type: "NOPE_RESPONSE", id: ev.data.id, ok: false, error: "Wallet is locked" });
+        return;
+      }
+
+      const { method, params } = ev.data.payload || {};
+      //setShowConnectionPanel(true);
+      //setConnectionRequest({ event: ev });
+      // Helper to derive address for a given network and account index
+      // accountIndex here refers to the index of the account in localStorage/accounts array,
+      // not the derivation index. So we need to load the mnemonic for that account first.
+      async function getAddress(network: string, accountIndex: number) {
+        // Get all accounts and their IDs
+        const accs = await SecureWallet.listAccounts();
+        const accId = accs[accountIndex];
+        if (!accId) return "";
+
+        // Load mnemonic for the selected account
+        const mnemonicForAccount = await SecureWallet.loadMnemonic(accId, masterPassword);
+        if (!mnemonicForAccount) return "";
+
+        const seed = await bip39.mnemonicToSeed(mnemonicForAccount);
+
+        if (network === "SOL") {
+          const solanaPath = `m/44'/501'/0'`;
+          const derivedSeed = derivePath(solanaPath, seed.toString("hex")).key;
+          const keypair = Keypair.fromSeed(derivedSeed);
+          return keypair.publicKey.toBase58();
+        }
+        if (network === "BTC") {
+          const bip32 = bip32Factory.default(ecc);
+          const btcRoot = bip32.fromSeed(seed, bitcoin.networks.bitcoin);
+          // BIP84 (native segwit) path
+          const btcChild = btcRoot.derivePath(`m/84'/0'/0'/0/0`);
+          const btcAddress = bitcoin.payments.p2wpkh({
+        pubkey: btcChild.publicKey,
+        network: bitcoin.networks.bitcoin,
+          }).address;
+          return btcAddress ?? "";
+        }
+        if (network === "ETH" || network === "BNB" || network === "AVAX" || network === "BASE" || network === "POL") {
+          // EVM chains use the same derivation path
+          const path = `m/44'/60'/0'/0/0`;
+          const wallet = ethers.Wallet.fromMnemonic(mnemonicForAccount, path);
+          return wallet.address;
+        }
+        if (network === "TRX") {
+          const root = hdkey.fromMasterSeed(seed);
+          const derivationPath = `m/44'/195'/0'/0/0`;
+          const child = root.derive(derivationPath);
+          const privateKeyHex = child?.privateKey?.toString("hex");
+          const tronWeb = new TronWeb({ fullHost: 'https://api.trongrid.io' });
+          return privateKeyHex ? tronWeb.address.fromPrivateKey(privateKeyHex) : "";
+        }
+        return "";
+      }
+        
+      // Helper to get keypair for signing for a given network/account
+      async function getKeypair(network: string, accountIndex: number) {
+        const seed = await bip39.mnemonicToSeed(decryptedMnemonic!);
+        if (network === "SOL") {
+          const solanaPath = `m/44'/501'/${accountIndex}'`;
+          const derivedSeed = derivePath(solanaPath, seed.toString("hex")).key;
+          return Keypair.fromSeed(derivedSeed);
+        }
+        // Add more as needed for other chains
+        return null;
+      }
+
+      // Handle getPublicKey for any network/account
+      if (method === "getPublicKey") {
+        (async () => {
+          try {
+            const network = params?.network || "SOL";
+            const accountIndex = localStorage.getItem("lastOpenedAccountIndex") ? parseInt(localStorage.getItem("lastOpenedAccountIndex")!) : 0;
+            const address = await getAddress(network, accountIndex);
+            console.log("getPublicKey for network:", network, "account index:", accountIndex, "address:", address);
+            reply({
+              type: "NOPE_RESPONSE",
+              id: ev.data.id,
+              ok: true,
+              result: address
+            });
+          } catch (e: any) {
+            reply({ type: "NOPE_RESPONSE", id: ev.data.id, ok: false, error: e.message });
+          }
+        })();
+      }
+
+
+      // Handle signMessage for any network/account
+      if (method === "signMessage") {
+        (async () => {
+          try {
+            const network = params?.network || "SOL";
+            const accountIndex = typeof params?.accountIndex === "number" ? params.accountIndex : 0;
+            setShowSignPanel(true);
+
+            await new Promise<void>((resolve, reject) => {
+              (window as any).__NOPEWALLET_CONFIRM_SIGN__ = () => { setShowSignPanel(false); resolve(); };
+              (window as any).__NOPEWALLET_CANCEL_SIGN__ = () => { setShowSignPanel(false); reject(new Error("User rejected")); };
+            });
+
+            if (network === "SOL") {
+              const keypair = await getKeypair("SOL", accountIndex);
+              const nacl = await import("tweetnacl");
+              const encoded = new TextEncoder().encode(params.message);
+              const signature = nacl.sign.detached(encoded, keypair!.secretKey);
+              reply({
+                type: "NOPE_RESPONSE",
+                id: ev.data.id,
+                ok: true,
+                result: Buffer.from(signature).toString("base64")
+              });
+            } else if (network === "ETH" || network === "BNB" || network === "AVAX" || network === "BASE" || network === "POL") {
+              const path = `m/44'/60'/0'/0/${accountIndex}`;
+              const wallet = ethers.Wallet.fromMnemonic(decryptedMnemonic, path);
+              const signature = await wallet.signMessage(params.message);
+              reply({
+                type: "NOPE_RESPONSE",
+                id: ev.data.id,
+                ok: true,
+                result: signature
+              });
+            } else if (network === "BTC") {
+              // For BTC, signMessage is not standard, but you can implement if needed
+              reply({
+                type: "NOPE_RESPONSE",
+                id: ev.data.id,
+                ok: false,
+                error: "BTC signMessage not implemented"
+              });
+            } else if (network === "TRX") {
+              // For TRX, signMessage is not standard, but you can implement if needed
+              reply({
+                type: "NOPE_RESPONSE",
+                id: ev.data.id,
+                ok: false,
+                error: "TRX signMessage not implemented"
+              });
+            } else {
+              reply({
+                type: "NOPE_RESPONSE",
+                id: ev.data.id,
+                ok: false,
+                error: "Unsupported network"
+              });
+            }
+          } catch (e: any) {
+            setShowSignPanel(false);
+            reply({ type: "NOPE_RESPONSE", id: ev.data.id, ok: false, error: e.message });
+          }
+        })();
+      }
+    }
+
+    window.addEventListener("message", handleMessage);
+
+    // wallet ready
+    if (window.opener) {
+      window.opener.postMessage({ type: "NOPE_READY" }, "*");
+    }
+
+    return () => window.removeEventListener("message", handleMessage);
+  }, [decryptedMnemonic]);
+
+
+
   return (
     <div className="w-full flex items-center justify-center min-h-screen p-3">
+
       {mode !== "dashboard" && (
         <>
           {/* {accounts.length > 0 && AccountSelector} */}
@@ -425,7 +681,7 @@ async function handleDeleteAccount(id: string) {
                   <DarkModeToggle />
                   <Home size={16} className="ml-4 text-gray-600 cursor-pointer" onClick={() => {
                     setShowIntro(true);
-                    location.reload();
+                    // location.reload();
                   }} />
                 </div>
                 <CardTitle className="flex-1 flex items-center justify-center gap-3 text-xl">
@@ -606,76 +862,76 @@ async function handleDeleteAccount(id: string) {
                     If you forget the password we cannot help you.
                     If you lose your recovery phrase, your assets will be lost forever and we cannot help you.
                   </p>
-                      {typeof window !== "undefined" && isWebAuthnSupported() && localStorage.getItem(CRED_ID_KEY) ? (
-                        <div className="flex items-center gap-2">
-                          <Input
-                      type={showMnemonic ? "text" : "password"}
-                      placeholder="Password (used for all your accounts)"
-                      value={masterPassword}
-                      onChange={(e) => setMasterPassword(e.target.value)}
-                      className="border-gray-700 dark:border-gray-400 pr-10"
-                    />
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="absolute right-10 top-2 text-gray-400"
-                      tabIndex={-1}
-                      type="button"
-                      onClick={() => setShowMnemonic((prev) => !prev)}
-                    >
-                      {showMnemonic ? <EyeOff size={16} /> : <Eye size={16} />}
-                    </Button>
-                        <Button
-                          variant="outline"
-                          className="flex items-center gap-2"
-                          onClick={handleBioUnlock}
-                        >
-                          <Fingerprint size={16} />
-                          Unlock with Biometrics
-                        </Button> 
-                          
-                        </div>
-                      ) : (
-                        <>
-                        <div className="relative flex items-center">
-                    <Input
-                      type={showMnemonic ? "text" : "password"}
-                      placeholder="Password (used for all your accounts)"
-                      value={masterPassword}
-                      onChange={(e) => setMasterPassword(e.target.value)}
-                      className="border-gray-700 dark:border-gray-400 pr-10"
-                    />
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="absolute right-10 top-2 text-gray-400"
-                      tabIndex={-1}
-                      type="button"
-                      onClick={() => setShowMnemonic((prev) => !prev)}
-                    >
-                      {showMnemonic ? <EyeOff size={16} /> : <Eye size={16} />}
-                    </Button>
-                  </div>
-                  <div className="flex items-center gap-2 justify-center">
-                      <input
-                      type="checkbox"
-                      onChange={async (e) => {
-                        if (e.target.checked) {
-                        await handleRegister();
-                        } else {
-                        handleForget();
-                        }
-                      }}
-                      id="biometric-enable"
-                      className="accent-blue-600 w-4 h-4"
-                      disabled={loading}
+                  {typeof window !== "undefined" && isWebAuthnSupported() && localStorage.getItem(CRED_ID_KEY) ? (
+                    <div className="flex items-center gap-2">
+                      <Input
+                        type={showMnemonic ? "text" : "password"}
+                        placeholder="Password (used for all your accounts)"
+                        value={masterPassword}
+                        onChange={(e) => setMasterPassword(e.target.value)}
+                        className="border-gray-700 dark:border-gray-400 pr-10"
                       />
-                      <label htmlFor="biometric-enable" className="text-xs text-gray-600 dark:text-gray-300 cursor-pointer">
-                      Enable Biometrics
-                      </label>
-                  </div>
-                      </>
-                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="absolute right-10 top-2 text-gray-400"
+                        tabIndex={-1}
+                        type="button"
+                        onClick={() => setShowMnemonic((prev) => !prev)}
+                      >
+                        {showMnemonic ? <EyeOff size={16} /> : <Eye size={16} />}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        className="flex items-center gap-2"
+                        onClick={handleBioUnlock}
+                      >
+                        <Fingerprint size={16} />
+                        Unlock with Biometrics
+                      </Button>
+
+                    </div>
+                  ) : (
+                    <>
+                      <div className="relative flex items-center">
+                        <Input
+                          type={showMnemonic ? "text" : "password"}
+                          placeholder="Password (used for all your accounts)"
+                          value={masterPassword}
+                          onChange={(e) => setMasterPassword(e.target.value)}
+                          className="border-gray-700 dark:border-gray-400 pr-10"
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="absolute right-10 top-2 text-gray-400"
+                          tabIndex={-1}
+                          type="button"
+                          onClick={() => setShowMnemonic((prev) => !prev)}
+                        >
+                          {showMnemonic ? <EyeOff size={16} /> : <Eye size={16} />}
+                        </Button>
+                      </div>
+                      <div className="flex items-center gap-2 justify-center">
+                        <input
+                          type="checkbox"
+                          onChange={async (e) => {
+                            if (e.target.checked) {
+                              await handleRegister();
+                            } else {
+                              handleForget();
+                            }
+                          }}
+                          id="biometric-enable"
+                          className="accent-blue-600 w-4 h-4"
+                          disabled={loading}
+                        />
+                        <label htmlFor="biometric-enable" className="text-xs text-gray-600 dark:text-gray-300 cursor-pointer">
+                          Enable Biometrics
+                        </label>
+                      </div>
+                    </>
+                  )}
                   <Button
                     onClick={mode === "import" ? handleImport : handleSave}
                     className="w-full md:w-auto bg-green-600 hover:bg-green-700 "
@@ -691,6 +947,32 @@ async function handleDeleteAccount(id: string) {
             <div className="h-16" />
           </CardContent>
         </Card>
+      )}
+
+      {showSignPanel && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+          <div className="bg-gold-cardback p-6 rounded-lg shadow-lg w-11/12 max-w-md">
+            <h2 className="text-xl font-semibold mb-4">Sign Message</h2>
+            <p className="mb-6">A dApp is requesting to sign a message with your wallet.</p>
+            <div className="flex justify-end gap-4">
+              <Button
+                variant="outline"
+                onClick={() => {
+                  (window as any).__NOPEWALLET_CANCEL_SIGN__();
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={() => {
+                  (window as any).__NOPEWALLET_CONFIRM_SIGN__();
+                }}
+              >
+                Confirm
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
 
       {showSettings && (
@@ -1039,14 +1321,17 @@ async function handleDeleteAccount(id: string) {
             </div>
             <div className="space-y-6 p-4 mt-4">
               <ul className="space-y-2">
-                {accounts.map(acc => (
+                {accounts.map((acc, idx) => (
                   <li
                     key={acc}
                     className={`flex items-center justify-between bg-gray-100 dark:bg-gray-800 rounded px-3 py-2 cursor-pointer ${acc === accountId ? "font-bold" : ""}`}
                     onClick={async () => {
                       if (acc !== accountId) {
                         setAccountId(acc);
+                        setCurrentAccIndex(idx);
                         setLastOpenedAccountId(acc);
+                        localStorage.setItem("lastOpenedAccountId", acc);
+                        localStorage.setItem("lastOpenedAccountIndex", idx.toString());
                         setListAccounts(false);
                         setError(null);
                         setLoading(true);
@@ -1112,7 +1397,111 @@ async function handleDeleteAccount(id: string) {
         </Card>
       )}
 
-      {mode === "dashboard" && addresses && balances && !showSettings && !showAccount && !listAccounts && (
+      {showConnectionPanel && connectionRequest && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-60">
+          <div className="bg-white dark:bg-gray-900 rounded-lg shadow-lg p-6 w-full max-w-md">
+            <h2 className="text-xl font-semibold mb-2">Connection Request</h2>
+            <p className="mb-4 text-gray-700 dark:text-gray-300">
+              A dApp is requesting to connect to your wallet.
+            </p>
+            <div className="mb-4">
+              <div className="font-semibold mb-1">Select Account</div>
+              <ul className="space-y-2">
+                {accounts.map((acc, idx) => (
+                  <li key={acc}>
+                    <Button
+                      variant={accountId === acc ? "default" : "outline"}
+                      className="w-full flex justify-between items-center"
+                      onClick={() => {
+                        setAccountId(acc);
+                        setLastOpenedAccountId(acc);
+                        localStorage.setItem("lastOpenedAccountId", acc);
+                      }}
+                    >
+                      <span>
+                        {acc.charAt(0).toUpperCase() + acc.slice(1)}
+                      </span>
+                      {accountId === acc && <span className="ml-2 text-green-500">Selected</span>}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div className="flex justify-end gap-2 mt-4">
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setShowConnectionPanel(false);
+                  setConnectionRequest(null);
+                  setMode("dashboard");
+                  // Optionally, send a rejection message to the dApp
+                  if (connectionRequest?.event?.source) {
+                    (connectionRequest.event.source as Window).postMessage(
+                      { type: "NOPE_CONNECTION_REJECTED" },
+                      connectionRequest.event.origin || "*"
+                    );
+                  }
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={async () => {
+                  // Find selected account index
+                  const idx = accounts.findIndex(acc => acc === accountId);
+                  // Send index back to opener (or parent)
+                  if (connectionRequest?.event?.source) {
+                    // Use "*" if origin is falsy, "null", or empty string
+                    const targetOrigin =
+                      connectionRequest.event.origin && connectionRequest.event.origin !== "null" && connectionRequest.event.origin !== ""
+                        ? connectionRequest.event.origin
+                        : "*";
+                    (connectionRequest.event.source as Window).postMessage(
+                      { type: "NOPE_CONNECTION_APPROVED", accountIndex: idx },
+                      targetOrigin
+                    );
+                    setCurrentAccIndex(idx);
+                  }
+                  setShowConnectionPanel(false);
+                  setConnectionRequest(null);
+                  setAccountId(accountId);
+                  setLastOpenedAccountId(accountId);
+                  localStorage.setItem("lastOpenedAccountId", accountId ?? "");
+                  setListAccounts(false);
+                  setError(null);
+                  setLoading(true);
+                  try {
+                    const decrypted = SecureWallet.loadMnemonic(accountId, masterPassword);
+                    if (!decrypted) {
+                      setError("Invalid password or wallet not found.");
+                      setAddresses(null);
+                      setBalances(null);
+                      setMnemonic("");
+                    } else {
+                      const mnemonicValue = await decrypted;
+                      setMnemonic(mnemonicValue!);
+                      const addrMap = await deriveAddresses(mnemonicValue!);
+                      await fetchBalances(addrMap);
+                    }
+                  } catch (e) {
+                    setError("Failed to load account.");
+                    setAddresses(null);
+                    setBalances(null);
+                    setMnemonic("");
+                  } finally {
+                    setLoading(false);
+                  }
+                }}
+                disabled={accountId == null}
+              >
+                Connect
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {mode === "dashboard" && addresses && balances && !showSettings && !showAccount && !listAccounts && !showSignPanel && !showConnectionPanel && !connectionRequest && (
         <Card className="bg-gold-cardside w-full max-w-none p-0 border border-gray-800 backdrop-blur-md rounded-none">
           {showSendModal && (
             <SendCrypto

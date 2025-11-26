@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>NopeWallet Connect & Sign Example</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script src="https://nopewallet.com/inject.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 2em; }
+    button { padding: 0.5em 1em; font-size: 1em; }
+    pre { background: #f4f4f4; padding: 1em; border-radius: 5px; margin-top: 1em; }
+    .btn-group { margin-bottom: 1em; }
+  </style>
+</head>
+<body>
+  <h1>NopeWallet Connect & Sign Example</h1>
+  <div class="btn-group">
+    <button id="connectBtn">Connect NopeWallet</button>
+    <button id="signBtn" disabled>Sign Message</button>
+    <button id="switchAccountBtn" disabled>Switch Account</button>
+    <button id="switchNetworkBtn" disabled>Switch Network</button>
+  </div>
+  <pre id="out"></pre>
+
+  <script>
+    let publicKey = null;
+    let currentNetwork = "BTC";
+
+    async function connectWallet() {
+      if (!window.nopewallet) {
+        alert("NopeWallet not injected; include https://nopewallet.com/inject.js and ensure popup is allowed.");
+        return;
+      }
+      let unlocked = false;
+      while (!unlocked) {
+        try {
+          const res = await window.nopewallet.request({ method: "getPublicKey", params: { network: currentNetwork } });
+          publicKey = res;
+          document.getElementById("out").innerText = "Connected!\nPublic Key:\n" + publicKey;
+          document.getElementById("signBtn").disabled = false;
+          document.getElementById("switchAccountBtn").disabled = false;
+          document.getElementById("switchNetworkBtn").disabled = false;
+          unlocked = true;
+        } catch (e) {
+          if (e && e.message && e.message.toLowerCase().includes("locked")) {
+            document.getElementById("out").innerText = "Please unlock your wallet...";
+            await new Promise(resolve => setTimeout(resolve, 1500));
+          } else {
+            alert("Connection failed: " + (e && e.message ? e.message : e));
+            break;
+          }
+        }
+      }
+    }
+
+    document.getElementById("connectBtn").onclick = connectWallet;
+
+    document.getElementById("signBtn").onclick = async () => {
+      if (!window.nopewallet) {
+        alert("NopeWallet not injected; include https://nopewallet.com/inject.js and ensure popup is allowed.");
+        return;
+      }
+      if (!publicKey) {
+        alert("Connect first to get public key.");
+        return;
+      }
+      try {
+        const message = "Login: paynope.com\nTimestamp: " + new Date().toISOString();
+        const res = await window.nopewallet.request({ method: "signMessage", params: { message } });
+        document.getElementById("out").innerText = "Public Key:\n" + publicKey + "\n\nSignature:\n" + JSON.stringify(res, null, 2);
+      } catch (e) {
+        alert("Signing failed: " + (e && e.message ? e.message : e));
+      }
+    };
+
+    document.getElementById("switchAccountBtn").onclick = async () => {
+      if (!window.nopewallet) return;
+      try {
+      // Request a new address/account from the wallet
+      const res = await window.nopewallet.request({ method: "getPublicKey", params: { network: currentNetwork, switchAccount: true } });
+      publicKey = res;
+      document.getElementById("out").innerText = "New Account!\nPublic Key:\n" + publicKey;
+      } catch (e) {
+      alert("Get new address failed: " + (e && e.message ? e.message : e));
+      }
+    };
+
+    document.getElementById("switchNetworkBtn").onclick = async () => {
+      if (!window.nopewallet) return;
+      try {
+        // Prompt user for a new network (e.g., BTC, ETH)
+        const network = prompt("Enter network (e.g., BTC, ETH):", currentNetwork);
+        if (!network) return;
+        currentNetwork = network;
+        // Request public key for the new network
+        const res = await window.nopewallet.request({ method: "getPublicKey", params: { network: currentNetwork } });
+        publicKey = res;
+        document.getElementById("out").innerText = "Switched Network!\nNetwork: " + currentNetwork + "\nPublic Key:\n" + publicKey;
+      } catch (e) {
+        alert("Switch network failed: " + (e && e.message ? e.message : e));
+      }
+    };
+  </script>
+</body>
+</html>
