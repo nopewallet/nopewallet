@@ -173,6 +173,7 @@ Contributions are welcome!
 - [x] Sending ETH, BNB, SOL, TRX, MATIC
 - [x] QR Code reader to send crypto
 - [x] Real-time charts and prices (Paynope integration)
+- [x] Connection to wallet and signing custom message
 - [ ] Sending Bitcoin
 - [ ] Browser extension version
 - [ ] Additional chain integrations (e.g., Avalanche)
