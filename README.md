@@ -4,9 +4,9 @@ Nopewallet is a self-custodial, multi-chain web wallet built with Next.js and
 TypeScript. Recovery material and signing keys stay in the browser; the server
 only relays signed transactions to network providers.
 
-**Nopewallet now supports QRL wallets using quantum-resistant XMSS one-time
-signatures, and adds Algorand integration alongside Algorand's Falcon-based
-post-quantum state-proof technology.**
+**Nopewallet can generate valid, network-compatible QRL and Algorand addresses,
+including QRL wallets with quantum-resistant XMSS one-time signatures and support
+for Algorand’s Falcon-based post-quantum technology.**
 
 The repository root is the current V4 release. Previous source releases are
 available from the [V1](https://github.com/nopewallet/nopewallet/tree/v1.0.0),
