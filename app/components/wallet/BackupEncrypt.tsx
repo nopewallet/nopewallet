@@ -56,7 +56,12 @@ const BackupEncrypt: React.FC = () => {
 
   return (
     <div>
-      <h2 className='text-sm mb-2'>Export Broswer LocalStorage (Backup)</h2>
+      <div className="mb-2 flex items-center justify-between gap-3">
+        <h2 className="text-sm font-medium">Export Browser LocalStorage (Backup)</h2>
+        <span className="rounded-full border border-gray-300 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-gray-500 dark:border-gray-700 dark:text-gray-400">
+          Nopewallet · Legacy
+        </span>
+      </div>
       <p className='text-[10px] mb-2'>
         You can convert all LocalStorage data into a downloadable JSON file.<br className='hidden md:block'/> If
         you forget your encryption password, you will not be able to recover your data.

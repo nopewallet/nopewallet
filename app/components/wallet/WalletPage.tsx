@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as bip39 from "bip39";
 import * as bitcoin from "bitcoinjs-lib";
 import * as bip32Factory from "bip32";
@@ -13,7 +13,14 @@ import { derivePath } from "ed25519-hd-key";
 import { SecureWallet } from "./secureWallet";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import SendCrypto from "./SendCrypto";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import SendCrypto, { WalletToken } from "./SendCrypto";
 import QRCode from "react-qr-code";
 import CryptoChart from "../CryptoChart";
 import BackupEncrypt from './BackupEncrypt';
@@ -70,11 +77,131 @@ type BalancesResponse = {
     usd?: number;
     price?: number;
     trc20_tokens?: number;
+    tokens?: Array<{
+      symbol: string;
+      balance: number;
+      usd?: number;
+      contract_address?: string;
+      decimals?: number;
+    }>;
+    tokens_usd?: number;
   };
 };
 
+const TRON_USDT_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+const TRON_USDT_DECIMALS = 6;
+const NETWORK_ICONS: Record<string, string> = {
+  BTC: "/cryptos/bitcoin-btc-logo.svg",
+  ETH: "/cryptos/ethereum-eth-logo.svg",
+  BNB: "/cryptos/bnb-bnb-logo.svg",
+  AVAX: "/cryptos/avalanche-avax-logo.svg",
+  SOL: "/cryptos/solana-sol-logo.svg",
+  TRX: "/cryptos/tron.svg",
+  BASE: "/cryptos/base-logo.svg",
+  POL: "/cryptos/polygon-matic-logo.svg",
+};
+
+function withKnownTokenMetadata(
+  network: string,
+  token: NonNullable<BalancesResponse[string]["tokens"]>[number],
+) {
+  if (
+    network === "TRX" &&
+    token.symbol.toUpperCase() === "USDT" &&
+    token.contract_address?.toUpperCase() === TRON_USDT_CONTRACT.toUpperCase()
+  ) {
+    return {
+      ...token,
+      decimals: token.decimals ?? TRON_USDT_DECIMALS,
+    };
+  }
+  return token;
+}
+
 interface WalletPageProps {
   mnemonic: string;
+}
+
+type ConnectedApp = {
+  origin: string;
+  name: string;
+  url?: string;
+  icon?: string;
+  network: string;
+  account: string;
+  address: string;
+  connectedAt: string;
+  lastUsedAt: string;
+};
+
+const CONNECTED_APPS_STORAGE_KEY = "nopewallet:connected-apps";
+
+function readConnectedApps(): ConnectedApp[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem(CONNECTED_APPS_STORAGE_KEY) || "[]");
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is ConnectedApp =>
+        Boolean(item) &&
+        typeof item.origin === "string" &&
+        typeof item.name === "string" &&
+        typeof item.network === "string" &&
+        typeof item.account === "string" &&
+        typeof item.address === "string",
+      )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeConnectedApps(apps: ConnectedApp[]) {
+  localStorage.setItem(CONNECTED_APPS_STORAGE_KEY, JSON.stringify(apps));
+}
+
+function RequestIdentity({
+  name,
+  origin,
+  iconUrl,
+  action,
+}: {
+  name?: string;
+  origin?: string;
+  iconUrl?: string;
+  action: string;
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+  const displayName = name || (() => {
+    if (!origin) return "This application";
+    try {
+      return new URL(origin).hostname;
+    } catch {
+      return "This application";
+    }
+  })();
+  const initial = displayName.charAt(0).toUpperCase();
+
+  return (
+    <div className="flex flex-col items-center text-center">
+      <div className="mb-3 flex h-16 w-16 items-center justify-center overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800">
+        {iconUrl && !imageFailed ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={iconUrl}
+            alt={`${displayName} logo`}
+            className="h-full w-full object-contain p-2"
+            onError={() => setImageFailed(true)}
+          />
+        ) : (
+          <span className="text-2xl font-semibold text-gray-600 dark:text-gray-200">{initial}</span>
+        )}
+      </div>
+      <h2 className="text-xl font-semibold leading-tight">
+        {displayName} wants to {action}
+      </h2>
+      {origin && <p className="mt-1 max-w-full break-all text-xs text-gray-500 dark:text-gray-400">{origin}</p>}
+    </div>
+  );
 }
 
 declare global {
@@ -108,8 +235,10 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   const [newAccountId, setNewAccountId] = useState<string>("");
   const [lastOpenedAccountId, setLastOpenedAccountId] = useState<string | undefined>(undefined);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"account" | "preferences" | "security" | "backup">("account");
   const [showAccount, setShowAccount] = useState(false);
   const [selectedSymbol, setSelectedSymbol] = useState("");
+  const [selectedToken, setSelectedToken] = useState<WalletToken | null>(null);
   const [selectedBalance, setSelectedBalance] = useState<number | null>(null);
   const [selectedUSD, setSelectedUSD] = useState<number | null>(null);
   const [localPassword, setLocalPassword] = useState("");
@@ -125,13 +254,148 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   const [unlocked, setUnlocked] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [forgot, setForgot] = useState(false);
+  const [connectedApps, setConnectedApps] = useState<ConnectedApp[]>([]);
   const [showSignPanel, setShowSignPanel] = useState(false);
+  const [signRequest, setSignRequest] = useState<{
+    origin?: string;
+    network: string;
+    account: string;
+    address?: string;
+    message: string;
+    appName?: string;
+    appUrl?: string;
+    appIcon?: string;
+    description?: string;
+    nonce?: string;
+    issuedAt?: string;
+    requestId?: string;
+    chainId?: string | number;
+    allowAccountSelection?: boolean;
+  } | null>(null);
   const [showConnectionPanel, setShowConnectionPanel] = useState(false);
-  const [connectionRequest, setConnectionRequest] = useState<{ event: MessageEvent } | null>(null);
+  const [connectionRequest, setConnectionRequest] = useState<{
+    event: MessageEvent;
+    network: string;
+    appName?: string;
+    appUrl?: string;
+    appIcon?: string;
+    description?: string;
+  } | null>(null);
+  const connectionRequestIdRef = useRef<string | number | null>(null);
+  const lockedRequestRef = useRef<MessageEvent | null>(null);
+  const lockedRequestAtRef = useRef(0);
+  const [connectionAccountId, setConnectionAccountId] = useState<string | undefined>(undefined);
+  const connectedAccountIndexRef = useRef(0);
   const [currentAccIndex, setCurrentAccIndex] = useState(0);
+
+  function openNetworkAsset(network: string, assetBalance: number, usd?: number) {
+    setSelectedSymbol(network);
+    setSelectedToken(null);
+    setSelectedBalance(assetBalance);
+    setSelectedUSD(usd ?? null);
+    setShowAccount(true);
+    setDecryptedMnemonic(decryptedMnemonic);
+  }
+
+  function openTokenAsset(network: string, token: WalletToken) {
+    setSelectedSymbol(network);
+    setSelectedToken(token);
+    setSelectedBalance(token.balance);
+    setSelectedUSD(token.usd ?? null);
+    setShowAccount(true);
+    setDecryptedMnemonic(decryptedMnemonic);
+  }
+
+  function renderTokenAssetRow(
+    network: string,
+    token: NonNullable<BalancesResponse[string]["tokens"]>[number],
+  ) {
+    token = withKnownTokenMetadata(network, token);
+    const canSend = Boolean(token.contract_address) && token.decimals !== undefined;
+    const normalizedToken: WalletToken | null = canSend
+      ? {
+        symbol: token.symbol,
+        balance: token.balance,
+        usd: token.usd,
+        contractAddress: token.contract_address!,
+        decimals: token.decimals!,
+      }
+      : null;
+    return (
+      <div
+        key={`${network}-${token.symbol}-${token.contract_address || token.balance}`}
+        onClick={() => normalizedToken && openTokenAsset(network, normalizedToken)}
+        className="wallet-asset-row bg-gold-cardback p-3 border border-gray-700"
+        role={normalizedToken ? "button" : undefined}
+        tabIndex={normalizedToken ? 0 : undefined}
+        onKeyDown={event => {
+          if (normalizedToken && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            openTokenAsset(network, normalizedToken);
+          }
+        }}
+      >
+        <div className="flex justify-between items-center cursor-pointer">
+          <div className="flex items-center min-w-0">
+            {token.symbol.toUpperCase() === "USDT" ? (
+              <img
+                src="/cryptos/tether-usdt-logo.svg"
+                alt="USDT"
+                className="w-7 h-7 mr-3 shrink-0"
+              />
+            ) : (
+              <span className="wallet-token-icon mr-3 shrink-0" aria-hidden="true">
+                {token.symbol.slice(0, 1).toUpperCase()}
+              </span>
+            )}
+            <div className="min-w-0">
+              <span className="align-middle font-semibold text-lg">{token.symbol}</span>
+              <img
+                src={NETWORK_ICONS[network]}
+                alt={network}
+                title={network}
+                className="mt-1 h-4 w-4"
+              />
+            </div>
+          </div>
+          <div className="flex flex-col items-end gap-1">
+            <p className="text-lg font-semibold">
+              {token.balance.toLocaleString(undefined, { maximumFractionDigits: 6 })}
+            </p>
+            <p className="text-[12px] text-gray-400">
+              {token.usd !== undefined ? `≈ $${token.usd.toFixed(2)} USD` : ""}
+            </p>
+          </div>
+        </div>
+        <p className="text-xs text-gray-500 break-all mt-3">
+          <Button
+            size="icon"
+            variant="ghost"
+            className="p-1 text-gray-500 hover:text-gray-700 h-4 w-4 mr-2"
+            title={`Copy ${network} address`}
+            onClick={event => {
+              event.stopPropagation();
+              navigator.clipboard.writeText(addresses[network]);
+            }}
+          >
+            <Copy size={16} />
+          </Button>
+          <span className="font-mono">
+            {addresses[network]
+              ? `${addresses[network].slice(0, 6)}...${addresses[network].slice(-6)}`
+              : ""}
+          </span>
+          {!canSend && (
+            <span className="ml-2 text-amber-500">Sending unavailable: token metadata is incomplete</span>
+          )}
+        </p>
+      </div>
+    );
+  }
 
   // Load accounts on mount
   useEffect(() => {
+    setConnectedApps(readConnectedApps());
     (async () => {
       const accs = await SecureWallet.listAccounts();
       console.log("Loaded accounts:", accs);
@@ -142,8 +406,8 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       let id = storedId && accs.includes(storedId)
         ? storedId
         : (lastOpenedAccountId && accs.includes(lastOpenedAccountId)
-            ? lastOpenedAccountId
-            : accs[0]);
+          ? lastOpenedAccountId
+          : accs[0]);
 
       if (accs.length) {
         setAccountId(id);
@@ -160,6 +424,48 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  function saveConnectedApp(app: ConnectedApp) {
+    setConnectedApps(current => {
+      const next = [
+        app,
+        ...current.filter(item => item.origin !== app.origin),
+      ];
+      writeConnectedApps(next);
+      return next;
+    });
+  }
+
+  function touchConnectedApp(
+    origin: string,
+    network: string,
+    account?: string,
+    address?: string,
+  ) {
+    setConnectedApps(current => {
+      const next = current.map(app =>
+        app.origin === origin
+          ? {
+            ...app,
+            network,
+            account: account || app.account,
+            address: address || app.address,
+            lastUsedAt: new Date().toISOString(),
+          }
+          : app,
+      );
+      writeConnectedApps(next);
+      return next;
+    });
+  }
+
+  function disconnectApp(origin: string) {
+    setConnectedApps(current => {
+      const next = current.filter(app => app.origin !== origin);
+      writeConnectedApps(next);
+      return next;
+    });
+  }
 
   // Helper to refresh account list
   const refreshAccounts = async () => {
@@ -224,7 +530,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       console.log("Fetched balances:", results);
       const formatted: any = {};
       for (const [shortChain, value] of Object.entries(results)) {
-        const data = value as { balance?: number; usd?: number };
+        const data = value as BalancesResponse[string];
         if (data && typeof data.balance === "number") {
           let displayBalance: string | number = data.balance;
           if (shortChain === "BTC") {
@@ -243,9 +549,17 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
           formatted[shortChain] = {
             ...data,
             balance: Number(displayBalance),
+            tokens: (data.tokens ?? []).map(token =>
+              withKnownTokenMetadata(shortChain, token)
+            ),
           };
         } else {
-          formatted[shortChain] = data;
+          formatted[shortChain] = {
+            ...data,
+            tokens: (data.tokens ?? []).map(token =>
+              withKnownTokenMetadata(shortChain, token)
+            ),
+          };
         }
       }
       setBalances(formatted);
@@ -281,12 +595,13 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       await SecureWallet.saveMnemonic(mnemonic, masterPassword, false, newAccountId);
       await refreshAccounts();
       const addrMap = await deriveAddresses(mnemonic);
-      await fetchBalances(addrMap);
+      setBalances(null);
       setMode("dashboard");
       setMnemonic("");
       setShowMnemonic(false);
       setMasterPassword("");
       setError(null);
+      void fetchBalances(addrMap);
     } catch (e) {
       console.error(e);
       setError((e instanceof Error ? e.message : String(e)));
@@ -315,6 +630,11 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   async function handleDeleteAccount(id: string) {
     if (!window.confirm("Delete this account? This cannot be undone.")) return;
     await SecureWallet.clearMnemonic(id);
+    setConnectedApps(current => {
+      const next = current.filter(app => app.account !== id);
+      writeConnectedApps(next);
+      return next;
+    });
     await refreshAccounts();
     const remaining = await SecureWallet.listAccounts();
     if (remaining.length) {
@@ -355,11 +675,12 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       }
       setMnemonic(decrypted);
       const addrMap = await deriveAddresses(decrypted);
-      await fetchBalances(addrMap);
       setMode("dashboard");
+      setBalances(null);
       setShowMnemonic(false);
       setError(null);
       setMnemonic("");
+      void fetchBalances(addrMap);
 
       // Prepare signing functions
       if (decrypted) {
@@ -375,7 +696,14 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         window.nopewallet = {
           publicKey: keypair.publicKey.toBase58(),
           signMessage: async (msg: string) => {
-            // Show sign panel for user confirmation
+            setSignRequest({
+              network: "SOL",
+              account: lastOpenedId || "Current account",
+              address: keypair.publicKey.toBase58(),
+              message: msg,
+              appName: "Current application",
+              allowAccountSelection: false,
+            });
             setShowSignPanel(true);
             return new Promise((resolve, reject) => {
               const handleSign = async () => {
@@ -383,16 +711,19 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                   const encoded = new TextEncoder().encode(msg);
                   const signature = nacl.sign.detached(encoded, keypair.secretKey);
                   setShowSignPanel(false);
+                  setSignRequest(null);
                   resolve(Buffer.from(signature).toString("base64"));
                 } catch (e) {
                   setShowSignPanel(false);
+                  setSignRequest(null);
                   reject(e);
                 }
               };
               // Attach handlers to window for the panel to use
-              (window as any).__NOPEWALLET_SIGN_MESSAGE__ = handleSign;
+              (window as any).__NOPEWALLET_CONFIRM_SIGN__ = handleSign;
               (window as any).__NOPEWALLET_CANCEL_SIGN__ = () => {
                 setShowSignPanel(false);
+                setSignRequest(null);
                 reject(new Error("User rejected"));
               };
             });
@@ -447,12 +778,13 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         }
         setMnemonic(decrypted);
         const addrMap = await deriveAddresses(decrypted);
-        await fetchBalances(addrMap);
         setMode("dashboard");
+        setBalances(null);
         setShowMnemonic(false);
         setRegistered(true);
         setError(null);
         setMnemonic("");
+        void fetchBalances(addrMap);
       } catch (e) {
         console.error(e);
         setError("Unlock failed.");
@@ -501,13 +833,21 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
 
       // wallet locked
       if (!decryptedMnemonic) {
-        reply({ type: "NOPE_RESPONSE", id: ev.data.id, ok: false, error: "Wallet is locked" });
+        if (lockedRequestRef.current) {
+          reply({
+            type: "NOPE_RESPONSE",
+            id: ev.data.id,
+            ok: false,
+            error: "Another wallet request is already waiting for unlock",
+          });
+          return;
+        }
+        lockedRequestRef.current = ev;
+        lockedRequestAtRef.current = Date.now();
         return;
       }
 
       const { method, params } = ev.data.payload || {};
-      //setShowConnectionPanel(true);
-      //setConnectionRequest({ event: ev });
       // Helper to derive address for a given network and account index
       // accountIndex here refers to the index of the account in localStorage/accounts array,
       // not the derivation index. So we need to load the mnemonic for that account first.
@@ -535,8 +875,8 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
           // BIP84 (native segwit) path
           const btcChild = btcRoot.derivePath(`m/84'/0'/0'/0/0`);
           const btcAddress = bitcoin.payments.p2wpkh({
-        pubkey: btcChild.publicKey,
-        network: bitcoin.networks.bitcoin,
+            pubkey: btcChild.publicKey,
+            network: bitcoin.networks.bitcoin,
           }).address;
           return btcAddress ?? "";
         }
@@ -556,12 +896,12 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         }
         return "";
       }
-        
+
       // Helper to get keypair for signing for a given network/account
-      async function getKeypair(network: string, accountIndex: number) {
-        const seed = await bip39.mnemonicToSeed(decryptedMnemonic!);
+      async function getKeypair(network: string, accountMnemonic: string) {
+        const seed = await bip39.mnemonicToSeed(accountMnemonic);
         if (network === "SOL") {
-          const solanaPath = `m/44'/501'/${accountIndex}'`;
+          const solanaPath = "m/44'/501'/0'";
           const derivedSeed = derivePath(solanaPath, seed.toString("hex")).key;
           return Keypair.fromSeed(derivedSeed);
         }
@@ -573,9 +913,71 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       if (method === "getPublicKey") {
         (async () => {
           try {
-            const network = params?.network || "SOL";
-            const accountIndex = localStorage.getItem("lastOpenedAccountIndex") ? parseInt(localStorage.getItem("lastOpenedAccountIndex")!) : 0;
+            const network = typeof params?.network === "string" ? params.network : "SOL";
+            if (connectionRequestIdRef.current !== null) {
+              reply({
+                type: "NOPE_RESPONSE",
+                id: ev.data.id,
+                ok: false,
+                error: "Another connection request is already pending"
+              });
+              return;
+            }
+
+            connectionRequestIdRef.current = ev.data.id;
+            setConnectionRequest({
+              event: ev,
+              network,
+              appName: typeof params?.dapp?.name === "string" ? params.dapp.name : undefined,
+              appUrl: typeof params?.dapp?.url === "string" ? params.dapp.url : undefined,
+              appIcon: typeof params?.dapp?.icon === "string" ? params.dapp.icon : undefined,
+              description: typeof params?.dapp?.description === "string" ? params.dapp.description : undefined,
+            });
+            setConnectionAccountId(accountId);
+            setShowConnectionPanel(true);
+
+            const accountIndex = await new Promise<number>((resolve, reject) => {
+              (window as any).__NOPEWALLET_CONFIRM_CONNECTION__ = resolve;
+              (window as any).__NOPEWALLET_CANCEL_CONNECTION__ = () =>
+                reject(new Error("User rejected the connection"));
+            });
+
+            const selectedAccountId = accounts[accountIndex];
+            if (!selectedAccountId) {
+              throw new Error("Selected account is not available");
+            }
+
             const address = await getAddress(network, accountIndex);
+            if (!address) {
+              throw new Error("Unable to derive an address for the selected account");
+            }
+
+            const selectedMnemonic = await SecureWallet.loadMnemonic(selectedAccountId, masterPassword);
+            if (!selectedMnemonic) {
+              throw new Error("Unable to unlock the selected account");
+            }
+
+            setAccountId(selectedAccountId);
+            setDecryptedMnemonic(selectedMnemonic);
+            setLastOpenedAccountId(selectedAccountId);
+            setCurrentAccIndex(accountIndex);
+            connectedAccountIndexRef.current = accountIndex;
+            localStorage.setItem("lastOpenedAccountId", selectedAccountId);
+            localStorage.setItem("lastOpenedAccountIndex", accountIndex.toString());
+            const now = new Date().toISOString();
+            saveConnectedApp({
+              origin: ev.origin,
+              name: typeof params?.dapp?.name === "string"
+                ? params.dapp.name
+                : (typeof params?.dapp?.url === "string" ? params.dapp.url : ev.origin),
+              url: typeof params?.dapp?.url === "string" ? params.dapp.url : undefined,
+              icon: typeof params?.dapp?.icon === "string" ? params.dapp.icon : undefined,
+              network,
+              account: selectedAccountId,
+              address,
+              connectedAt: now,
+              lastUsedAt: now,
+            });
             console.log("getPublicKey for network:", network, "account index:", accountIndex, "address:", address);
             reply({
               type: "NOPE_RESPONSE",
@@ -585,6 +987,15 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
             });
           } catch (e: any) {
             reply({ type: "NOPE_RESPONSE", id: ev.data.id, ok: false, error: e.message });
+          } finally {
+            if (connectionRequestIdRef.current === ev.data.id) {
+              connectionRequestIdRef.current = null;
+              setShowConnectionPanel(false);
+              setConnectionRequest(null);
+              setConnectionAccountId(undefined);
+              delete (window as any).__NOPEWALLET_CONFIRM_CONNECTION__;
+              delete (window as any).__NOPEWALLET_CANCEL_CONNECTION__;
+            }
           }
         })();
       }
@@ -594,19 +1005,89 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       if (method === "signMessage") {
         (async () => {
           try {
-            const network = params?.network || "SOL";
-            const accountIndex = typeof params?.accountIndex === "number" ? params.accountIndex : 0;
+            const connectedApp = readConnectedApps().find(app => app.origin === ev.origin);
+            if (!connectedApp) {
+              throw new Error("This app is no longer connected. Connect it again before signing.");
+            }
+
+            const network = typeof params?.network === "string" ? params.network : "SOL";
+            if (connectedApp.network !== network) {
+              throw new Error(`The app is connected to ${connectedApp.network}. Connect again for ${network} before signing.`);
+            }
+            const messageToSign = params?.message;
+            if (typeof messageToSign !== "string") {
+              throw new Error("A text message is required for signing");
+            }
+
+            const accountIndex = accounts.indexOf(connectedApp.account);
+            if (accountIndex < 0) {
+              throw new Error("The connected account is no longer available. Connect the app again.");
+            }
+            const signingAccountId = accounts[accountIndex];
+            if (!signingAccountId) {
+              throw new Error("Connected account is unavailable");
+            }
+
+            const signingAddress = await getAddress(network, accountIndex);
+            if (!signingAddress || signingAddress !== connectedApp.address) {
+              throw new Error("The connected address no longer matches this wallet account. Connect the app again.");
+            }
+            setSignRequest({
+              origin: ev.origin,
+              network,
+              account: signingAccountId,
+              address: signingAddress || undefined,
+              message: messageToSign,
+              appName: typeof params?.dapp?.name === "string" ? params.dapp.name : undefined,
+              appUrl: typeof params?.dapp?.url === "string" ? params.dapp.url : undefined,
+              appIcon: typeof params?.dapp?.icon === "string" ? params.dapp.icon : undefined,
+              description: typeof params?.dapp?.description === "string" ? params.dapp.description : undefined,
+              nonce: typeof params?.nonce === "string" ? params.nonce : undefined,
+              issuedAt: typeof params?.issuedAt === "string" ? params.issuedAt : undefined,
+              requestId: typeof params?.requestId === "string" ? params.requestId : undefined,
+              chainId: typeof params?.chainId === "string" || typeof params?.chainId === "number"
+                ? params.chainId
+                : undefined,
+              allowAccountSelection: false,
+            });
             setShowSignPanel(true);
 
-            await new Promise<void>((resolve, reject) => {
-              (window as any).__NOPEWALLET_CONFIRM_SIGN__ = () => { setShowSignPanel(false); resolve(); };
+            const selectedSigningAccountId = await new Promise<string>((resolve, reject) => {
+              (window as any).__NOPEWALLET_SELECT_SIGN_ACCOUNT__ = async (selectedAccountId: string) => {
+                const selectedIndex = accounts.indexOf(selectedAccountId);
+                const selectedAddress = selectedIndex >= 0
+                  ? await getAddress(network, selectedIndex)
+                  : "";
+                setSignRequest(current => current ? {
+                  ...current,
+                  account: selectedAccountId,
+                  address: selectedAddress || undefined,
+                } : current);
+              };
+              (window as any).__NOPEWALLET_CONFIRM_SIGN__ = (selectedAccountId: string) => {
+                setShowSignPanel(false);
+                resolve(selectedAccountId);
+              };
               (window as any).__NOPEWALLET_CANCEL_SIGN__ = () => { setShowSignPanel(false); reject(new Error("User rejected")); };
             });
 
+            const selectedSigningAccount = selectedSigningAccountId || signingAccountId;
+            if (selectedSigningAccount !== connectedApp.account) {
+              throw new Error("Signatures must use the account originally connected to this app.");
+            }
+            const signingMnemonic = await SecureWallet.loadMnemonic(selectedSigningAccount, masterPassword);
+            if (!signingMnemonic) {
+              throw new Error("Connected account is unavailable");
+            }
+            const selectedSigningIndex = accounts.indexOf(selectedSigningAccount);
+            const selectedSigningAddress = (selectedSigningIndex >= 0
+              ? await getAddress(network, selectedSigningIndex)
+              : "") || undefined;
+
             if (network === "SOL") {
-              const keypair = await getKeypair("SOL", accountIndex);
+              const keypair = await getKeypair("SOL", signingMnemonic);
               const nacl = await import("tweetnacl");
-              const encoded = new TextEncoder().encode(params.message);
+              const encoded = new TextEncoder().encode(messageToSign);
               const signature = nacl.sign.detached(encoded, keypair!.secretKey);
               reply({
                 type: "NOPE_RESPONSE",
@@ -614,16 +1095,18 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 ok: true,
                 result: Buffer.from(signature).toString("base64")
               });
+              touchConnectedApp(ev.origin, network, selectedSigningAccount, selectedSigningAddress);
             } else if (network === "ETH" || network === "BNB" || network === "AVAX" || network === "BASE" || network === "POL") {
-              const path = `m/44'/60'/0'/0/${accountIndex}`;
-              const wallet = ethers.Wallet.fromMnemonic(decryptedMnemonic, path);
-              const signature = await wallet.signMessage(params.message);
+              const path = "m/44'/60'/0'/0/0";
+              const wallet = ethers.Wallet.fromMnemonic(signingMnemonic, path);
+              const signature = await wallet.signMessage(messageToSign);
               reply({
                 type: "NOPE_RESPONSE",
                 id: ev.data.id,
                 ok: true,
                 result: signature
               });
+              touchConnectedApp(ev.origin, network, selectedSigningAccount, selectedSigningAddress);
             } else if (network === "BTC") {
               // For BTC, signMessage is not standard, but you can implement if needed
               reply({
@@ -651,6 +1134,11 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
           } catch (e: any) {
             setShowSignPanel(false);
             reply({ type: "NOPE_RESPONSE", id: ev.data.id, ok: false, error: e.message });
+          } finally {
+            setSignRequest(null);
+            delete (window as any).__NOPEWALLET_CONFIRM_SIGN__;
+            delete (window as any).__NOPEWALLET_CANCEL_SIGN__;
+            delete (window as any).__NOPEWALLET_SELECT_SIGN_ACCOUNT__;
           }
         })();
       }
@@ -663,48 +1151,77 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       window.opener.postMessage({ type: "NOPE_READY" }, "*");
     }
 
+    if (decryptedMnemonic && lockedRequestRef.current) {
+      const pendingRequest = lockedRequestRef.current;
+      lockedRequestRef.current = null;
+      const isFresh = Date.now() - lockedRequestAtRef.current < 5 * 60 * 1000;
+      lockedRequestAtRef.current = 0;
+      if (isFresh) {
+        queueMicrotask(() => handleMessage(pendingRequest));
+      }
+    }
+
     return () => window.removeEventListener("message", handleMessage);
   }, [decryptedMnemonic]);
 
 
 
   return (
-    <div className="w-full flex items-center justify-center min-h-screen p-3">
+    <div className="wallet-app w-full min-h-screen flex items-center justify-center p-3 pb-32 sm:p-6 sm:pb-32">
 
       {mode !== "dashboard" && (
         <>
           {/* {accounts.length > 0 && AccountSelector} */}
           {mode === "unlock" && (
-            <Card className="bg-gold-cardside w-full md:w-3/5 p-3 border border-gray-800 backdrop-blur-md">
-              <CardHeader className="flex flex-row items-center justify-between">
-                <div className="absolute right-8 top-2 text-gray-400 flex flex-row items-center gap-2">
+            <Card className="wallet-auth-card bg-gold-cardside w-full max-w-lg border border-gray-800 backdrop-blur-md">
+              <CardHeader className="wallet-auth-header flex flex-row items-center justify-between">
+                <div className="wallet-auth-tools flex flex-row items-center gap-2">
                   <DarkModeToggle />
-                  <Home size={16} className="ml-4 text-gray-600 cursor-pointer" onClick={() => {
+                  <Home size={16} className="cursor-pointer" onClick={() => {
                     setShowIntro(true);
                     // location.reload();
                   }} />
                 </div>
-                <CardTitle className="flex-1 flex items-center justify-center gap-3 text-xl">
-                  {mode === "unlock" ? "Unlock Wallet" : "Wallet Setup"}
-                </CardTitle>
+                <TickerSafeLogo showText={false} size={48} className="mx-auto" colorClass="text-gray-700 dark:text-white" />
+                <div className="wallet-auth-brand">
+                  <span className="wallet-eyebrow">Your self-custody wallet</span>
+                  <CardTitle className="text-2xl sm:text-3xl">
+                    Welcome back
+                  </CardTitle>
+                  <p>Unlock your wallet to access your accounts and connected apps.</p>
+                </div>
               </CardHeader>
-              <CardContent>
+              <CardContent className="wallet-auth-content">
                 <div className="card space-y-4 text-center flex flex-col items-center justify-center">
-                  <div className="w-full md:w-2/3 mx-auto flex flex-col items-center justify-center">
+                  <form
+                    className="w-full mx-auto flex flex-col items-center justify-center"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void handleUnlock();
+                    }}
+                  >
                     <div className="flex w-full items-center gap-3">
                       <Input
                         type={showMnemonic ? "text" : "password"}
                         placeholder="Enter password"
                         value={masterPassword}
                         onChange={(e) => setMasterPassword(e.target.value)}
-                        className="border-gray-700 w-full"
+                        className="wallet-password-input border-gray-700 w-full"
                       />
-                      <Fingerprint onClick={handleBioUnlock} className="w-8 h-8" />
+                      <button
+                        type="button"
+                        onClick={handleBioUnlock}
+                        className="wallet-biometric-button"
+                        aria-label="Unlock with biometrics"
+                        title="Unlock with biometrics"
+                      >
+                        <Fingerprint className="w-5 h-5" />
+                      </button>
                     </div>
                     <Button
-                      onClick={handleUnlock}
+                      type="submit"
                       disabled={loading || !masterPassword}
-                      className="w-full bg-blue-600 hover:bg-blue-700 mt-4"
+                      className="wallet-primary-action w-full mt-4"
                     >
                       {loading ? (
                         <Loader2 className="animate-spin mr-2" size={16} />
@@ -714,8 +1231,9 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     </Button>
                     <div className="w-full flex flex-col items-center mt-4">
                       <Button
+                        type="button"
                         variant="outline"
-                        className="w-full mb-2"
+                        className="wallet-secondary-action w-full mb-2"
                         onClick={() => {
                           setMode("create");
                           setMnemonic("");
@@ -726,6 +1244,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                         <Plus size={16} className="mr-2" /> Create New Wallet
                       </Button>
                       <Button
+                        type="button"
                         variant="outline"
                         className="w-full"
                         onClick={() => {
@@ -737,11 +1256,12 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                       >
                         <LogOut size={16} className="mr-2" /> Import Existing Wallet
                       </Button>
-                      <div className="text-xs text-gray-500 mt-3">
+                      <div className="wallet-recovery text-xs mt-4">
                         <a href="#" onClick={() => setForgot(true)}>Forgot your password? You can <span className="font-semibold">reset</span> by removing all wallets from this device.</a>
                         <br />
                         {forgot && (
                           <Button
+                            type="button"
                             variant="destructive"
                             size="sm"
                             className="mt-2"
@@ -763,11 +1283,14 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                         )}
                       </div>
                     </div>
-                  </div>
+                  </form>
                 </div>
                 <div className="flex flex-col justify-center mt-4">
                   {error && <div className="text-red-400 text-sm mt-3 text-center">{error}</div>}
-                  <TickerSafeLogo size={40} letterSpacing={-4} className="mx-auto mt-6 text-gray-400 dark:text-gray-500" />
+                  <div className="wallet-security-note mt-5">
+                    <Shield size={14} />
+                    Your keys stay encrypted on this device
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -776,7 +1299,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       )}
       {(mode === "create" || mode === "import") && (
         <Card
-          className="bg-gold-cardside w-full md:w-3/5 p-3 border border-gray-800 rounded-2xl shadow-xl backdrop-blur-md"
+          className="wallet-setup-card bg-gold-cardside w-full max-w-2xl p-3 border border-gray-800 rounded-2xl shadow-xl backdrop-blur-md"
         >
           <CardHeader className="flex flex-row items-center justify-between mt--[-20px]">
             <TickerSafeLogo showText={false} colorClass='text-zinc-600 dark:text-gray-400' />
@@ -806,12 +1329,23 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
             </div>
           </CardHeader>
           <CardContent className="w-full h-full p-0 m-0">
-            <div className="flex justify-center items-center my-6">
+            <div className="flex justify-center items-center my-6 flex-col gap-2">
+              <span className="wallet-eyebrow">{mode === "create" ? "Create securely" : "Restore access"}</span>
               <span className="text-lg font-semibold">
                 {mode === "create" ? "Create New Wallet" : "Import Wallet"}
               </span>
             </div>
-            <div className="bg-gold-card space-y-4 text-center p-4 mt-16">
+            <form
+              className="bg-gold-card space-y-4 text-center p-4 mt-16"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (mode === "create" && !mnemonic) {
+                  handleCreate();
+                } else {
+                  void (mode === "import" ? handleImport() : handleSave());
+                }
+              }}
+            >
               {mode === "create" && (
                 <p className="bg-gold-cardback p-4 text-sm text-gray-700 dark:text-gray-200">Start with making your first account. Prepare a pen and paper to securely write down your recovery phrase.</p>
               )}
@@ -824,12 +1358,12 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               {mode === "create" && !mnemonic && (
                 <div className="flex flex-col items-center">
                   <Button
-                    onClick={handleCreate}
+                    type="submit"
                     className="w-full md:w-auto bg-blue-600 hover:bg-blue-700 "
                   >
                     <Plus size={16} className="mr-2" /> Create New Wallet
                   </Button>
-                  <Button className="w-full md:w-auto mt-2" onClick={() => setMode("import")}>
+                  <Button type="button" className="w-full md:w-auto mt-2" onClick={() => setMode("import")}>
                     <LogOut size={16} className="mr-2" /> Import Existing Wallet
                   </Button>
                 </div>
@@ -882,6 +1416,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                         {showMnemonic ? <EyeOff size={16} /> : <Eye size={16} />}
                       </Button>
                       <Button
+                        type="button"
                         variant="outline"
                         className="flex items-center gap-2"
                         onClick={handleBioUnlock}
@@ -933,7 +1468,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     </>
                   )}
                   <Button
-                    onClick={mode === "import" ? handleImport : handleSave}
+                    type="submit"
                     className="w-full md:w-auto bg-green-600 hover:bg-green-700 "
                   >
                     {loading ? (
@@ -943,7 +1478,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 </>
               )}
               {error && <div className="text-red-400 text-sm mt-3">{error}</div>}
-            </div>
+            </form>
             <div className="h-16" />
           </CardContent>
         </Card>
@@ -951,10 +1486,119 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
 
       {showSignPanel && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-gold-cardback p-6 rounded-lg shadow-lg w-11/12 max-w-md">
-            <h2 className="text-xl font-semibold mb-4">Sign Message</h2>
-            <p className="mb-6">A dApp is requesting to sign a message with your wallet.</p>
-            <div className="flex justify-end gap-4">
+          <div className="bg-gold-cardback max-h-[90vh] overflow-y-auto p-6 rounded-2xl shadow-lg w-11/12 max-w-md">
+            <RequestIdentity
+              name={signRequest?.appName}
+              origin={signRequest?.origin || signRequest?.appUrl}
+              iconUrl={signRequest?.appIcon}
+              action="sign a message"
+            />
+            <p className="mt-4 text-center text-sm text-gray-600 dark:text-gray-300">
+              Review the request carefully. Your signature proves ownership of this account without sharing your private key.
+            </p>
+            {signRequest && (
+              <div className="mb-4 mt-5 space-y-3 text-sm">
+                <div className="rounded border border-gray-300/40 p-3 space-y-1">
+                  {signRequest.appName && (
+                    <div>
+                      <span className="font-semibold">Application: </span>
+                      {signRequest.appName}
+                    </div>
+                  )}
+                  {signRequest.origin && (
+                    <div className="break-all">
+                      <span className="font-semibold">Origin: </span>
+                      {signRequest.origin}
+                    </div>
+                  )}
+                  {signRequest.appUrl && signRequest.appUrl !== signRequest.origin && (
+                    <div className="break-all">
+                      <span className="font-semibold">Website: </span>
+                      {signRequest.appUrl}
+                    </div>
+                  )}
+                  <div>
+                    <span className="font-semibold">Network: </span>
+                    {signRequest.network}
+                  </div>
+                  <div>
+                    <div className="font-semibold mb-1">Account</div>
+                    <Select
+                      value={signRequest.account}
+                      disabled={!signRequest.allowAccountSelection}
+                      onValueChange={(value) => {
+                        (window as any).__NOPEWALLET_SELECT_SIGN_ACCOUNT__?.(value);
+                      }}
+                    >
+                      <SelectTrigger className="w-full border-gray-300/40">
+                        <SelectValue placeholder="Select account" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {accounts.map(acc => (
+                          <SelectItem key={acc} value={acc}>
+                            {acc.charAt(0).toUpperCase() + acc.slice(1)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {signRequest.address && (
+                    <div className="break-all">
+                      <span className="font-semibold">Address: </span>
+                      {signRequest.address}
+                    </div>
+                  )}
+                  <div>
+                    <span className="font-semibold">Signing method: </span>
+                    {signRequest.network === "SOL"
+                      ? "Ed25519"
+                      : ["ETH", "BNB", "AVAX", "BASE", "POL"].includes(signRequest.network)
+                        ? "EIP-191 personal message"
+                        : "Not supported"}
+                  </div>
+                  {signRequest.nonce && (
+                    <div className="break-all">
+                      <span className="font-semibold">Nonce: </span>
+                      <span className="font-mono">{signRequest.nonce}</span>
+                    </div>
+                  )}
+                  {signRequest.issuedAt && (
+                    <div className="break-all">
+                      <span className="font-semibold">Issued at: </span>
+                      {signRequest.issuedAt}
+                    </div>
+                  )}
+                  {signRequest.chainId !== undefined && (
+                    <div>
+                      <span className="font-semibold">Chain ID: </span>
+                      {signRequest.chainId}
+                    </div>
+                  )}
+                  {signRequest.requestId && (
+                    <div className="break-all">
+                      <span className="font-semibold">Request ID: </span>
+                      <span className="font-mono">{signRequest.requestId}</span>
+                    </div>
+                  )}
+                  {signRequest.description && <div>{signRequest.description}</div>}
+                </div>
+                <div>
+                  <div className="flex justify-between gap-3 mb-1">
+                    <span className="font-semibold">Full message</span>
+                    <span className="text-xs opacity-70">
+                      {new TextEncoder().encode(signRequest.message).length} bytes
+                    </span>
+                  </div>
+                  <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-gray-300/40 p-3 font-mono text-xs">
+                    {signRequest.message}
+                  </pre>
+                </div>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  This signature does not submit a transaction or transfer funds.
+                </p>
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-3">
               <Button
                 variant="outline"
                 onClick={() => {
@@ -965,10 +1609,10 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </Button>
               <Button
                 onClick={() => {
-                  (window as any).__NOPEWALLET_CONFIRM_SIGN__();
+                  (window as any).__NOPEWALLET_CONFIRM_SIGN__(signRequest?.account);
                 }}
               >
-                Confirm
+                Sign message
               </Button>
             </div>
           </div>
@@ -976,9 +1620,9 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       )}
 
       {showSettings && (
-        <Card className="bg-gold-cardside w-full sm:max-w-none sm:p-0 border border-gray-800 backdrop-blur-md rounded-none">
-          <CardContent className="card min-h-[700px] p-0 space-y-5">
-            <div className="flex justify-between items-center p-4">
+        <Card className="wallet-workspace bg-gold-cardside w-full sm:p-0 border border-gray-800 backdrop-blur-md rounded-none">
+          <CardContent className="wallet-settings card min-h-[700px] p-0 space-y-5">
+            <div className="wallet-page-header flex justify-between items-center p-4">
               {/* Far left aligned */}
               <div className="flex-1 flex justify-start items-center">
                 <span className="font-semibold text-2xl">Settings</span>
@@ -994,9 +1638,26 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
 
               </div>
             </div>
-            <div className="space-y-6 p-4 mt-4">
+            <div className="wallet-settings-tabs px-4 pt-4">
+              {[
+                ["account", "Account & Apps"],
+                ["preferences", "Preferences"],
+                ["security", "Security"],
+                ["backup", "Backup"],
+              ].map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={settingsTab === value ? "active" : ""}
+                  onClick={() => setSettingsTab(value as typeof settingsTab)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="wallet-settings-panel space-y-6 p-4 mt-4">
               {/* 1. List accounts with remove option */}
-              <div>
+              <div className={settingsTab === "account" ? "" : "hidden"}>
                 <h4 className="font-semibold mb-2 text-lg">Account</h4>
                 <ul className="space-y-2">
                   {accountId && (
@@ -1021,8 +1682,101 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                   )}
                 </ul>
               </div>
+              <div className={settingsTab === "account" ? "" : "hidden"}>
+                <div className="mb-2 flex items-center justify-between gap-3">
+                  <div>
+                    <h4 className="font-semibold text-lg">Connected Apps</h4>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      Apps that have received access to one of your public addresses.
+                    </p>
+                  </div>
+                  {connectedApps.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="shrink-0 text-red-500"
+                      onClick={() => {
+                        if (window.confirm("Disconnect all apps from this wallet? They will need your approval before connecting again.")) {
+                          setConnectedApps([]);
+                          writeConnectedApps([]);
+                          setMessage("All connected apps were disconnected.");
+                          setTimeout(() => setMessage(null), 10000);
+                        }
+                      }}
+                    >
+                      Disconnect all
+                    </Button>
+                  )}
+                </div>
+                {connectedApps.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-gray-300 p-4 text-sm text-gray-500 dark:border-gray-700 dark:text-gray-400">
+                    No apps connected yet. New apps will appear here after you approve a connection.
+                  </div>
+                ) : (
+                  <ul className="space-y-3">
+                    {connectedApps.map(app => (
+                      <li
+                        key={app.origin}
+                        className="rounded-xl border border-gray-200 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800"
+                      >
+                        <div className="flex items-start gap-3">
+                          <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-white dark:border-gray-600 dark:bg-gray-900">
+                            {app.icon ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={app.icon}
+                                alt={`${app.name} logo`}
+                                className="h-full w-full object-contain p-1.5"
+                                onError={event => {
+                                  event.currentTarget.style.display = "none";
+                                }}
+                              />
+                            ) : (
+                              <span className="text-lg font-semibold">
+                                {app.name.charAt(0).toUpperCase()}
+                              </span>
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold">{app.name}</div>
+                            <div className="break-all text-xs text-gray-500 dark:text-gray-400">
+                              {app.origin}
+                            </div>
+                            <div className="mt-2 grid gap-1 text-xs">
+                              <div><span className="font-semibold">Network:</span> {app.network}</div>
+                              <div><span className="font-semibold">Account:</span> {app.account}</div>
+                              <div className="break-all">
+                                <span className="font-semibold">Address:</span> {app.address}
+                              </div>
+                              <div className="text-gray-500 dark:text-gray-400">
+                                Last used {new Date(app.lastUsedAt).toLocaleString()}
+                              </div>
+                            </div>
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="shrink-0 text-red-500"
+                            onClick={() => {
+                              if (window.confirm(`Disconnect ${app.name}? It will need your approval before connecting again.`)) {
+                                disconnectApp(app.origin);
+                                setMessage(`${app.name} was disconnected.`);
+                                setTimeout(() => setMessage(null), 10000);
+                              }
+                            }}
+                          >
+                            Disconnect
+                          </Button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
               {/* Enable and Disable showIntro - Default Page login or intro */}
-              <div>
+              <div className={settingsTab === "preferences" ? "" : "hidden"}>
                 <h4 className="font-semibold mb-2 text-lg">First Page</h4>
                 <div className="flex items-center gap-2">
                   <Button
@@ -1052,7 +1806,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </div>
 
               {/* 2. Enable fingerprint login option */}
-              <div>
+              <div className={settingsTab === "security" ? "" : "hidden"}>
                 <h4 className="font-semibold mb-2 text-lg">Biometric Login</h4>
 
                 {typeof window !== "undefined" && localStorage.getItem(CRED_ID_KEY) ? (
@@ -1071,7 +1825,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </div>
 
               {/* 4. Show mnemonic for selected account */}
-              <div>
+              <div className={settingsTab === "security" ? "" : "hidden"}>
                 <h4 className="font-semibold mb-2 text-lg">Backup Phrase</h4>
                 <div className="flex flex-col gap-2">
                   <div className="relative">
@@ -1139,9 +1893,10 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </div>
 
 
-              {/* 4. Backup/Restore LocalStorage */}
-              <h4 className="font-semibold mb-2 text-lg">Encrypted Wallet Backup & Restore</h4>
-              <BackupEncrypt />
+              <div className={settingsTab === "backup" ? "" : "hidden"}>
+                <h4 className="font-semibold mb-2 text-lg">Encrypted Wallet Backup & Restore</h4>
+                <BackupEncrypt />
+              </div>
 
 
             </div>
@@ -1150,45 +1905,61 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       )}
 
       {showAccount && (
-        <Card className="bg-gold-cardside w-full sm:max-w-none sm:p-0 border border-gray-800 backdrop-blur-md rounded-none">
-          <CardContent className="card min-h-[700px] p-0 space-y-5">
-            <div className="flex items-center justify-between mb-4 p-4">
+        <Card className="wallet-workspace bg-gold-cardside w-full sm:p-0 border border-gray-800 backdrop-blur-md rounded-none">
+          <CardContent className="wallet-detail card min-h-[700px] p-0 space-y-5">
+            <div className="wallet-detail-header flex items-center justify-between p-4">
               <div className="flex items-center">
-                <img
-                  src={
-                    {
-                      BTC: "/cryptos/bitcoin-btc-logo.svg",
-                      ETH: "/cryptos/ethereum-eth-logo.svg",
-                      BNB: "/cryptos/bnb-bnb-logo.svg",
-                      AVAX: "/cryptos/avalanche-avax-logo.svg",
-                      SOL: "/cryptos/solana-sol-logo.svg",
-                      TRX: "/cryptos/tron.svg",
-                      BASE: "/cryptos/base-logo.svg",
-                      POL: "/cryptos/polygon-matic-logo.svg",
-                    }[selectedSymbol] || "/cryptos/walletconnect-icon.svg"
-                  }
-                  alt={selectedSymbol}
-                  title={selectedSymbol}
-                  className="w-8 h-8 mr-2 inline-block align-middle"
-                />
-                <span className="align-middle text-lg font-semibold">{selectedSymbol}</span>
+                {selectedToken && selectedToken.symbol.toUpperCase() !== "USDT" ? (
+                  <span className="wallet-token-icon mr-2" aria-hidden="true">
+                    {selectedToken.symbol.slice(0, 1).toUpperCase()}
+                  </span>
+                ) : (
+                  <img
+                    src={
+                      selectedToken?.symbol.toUpperCase() === "USDT"
+                        ? "/cryptos/tether-usdt-logo.svg"
+                        : {
+                          BTC: "/cryptos/bitcoin-btc-logo.svg",
+                          ETH: "/cryptos/ethereum-eth-logo.svg",
+                          BNB: "/cryptos/bnb-bnb-logo.svg",
+                          AVAX: "/cryptos/avalanche-avax-logo.svg",
+                          SOL: "/cryptos/solana-sol-logo.svg",
+                          TRX: "/cryptos/tron.svg",
+                          BASE: "/cryptos/base-logo.svg",
+                          POL: "/cryptos/polygon-matic-logo.svg",
+                        }[selectedSymbol] || "/cryptos/walletconnect-icon.svg"
+                    }
+                    alt={selectedToken?.symbol || selectedSymbol}
+                    title={selectedToken?.symbol || selectedSymbol}
+                    className="w-8 h-8 mr-2 inline-block align-middle"
+                  />
+                )}
+                <span className="align-middle text-lg font-semibold">
+                  {selectedToken?.symbol || selectedSymbol}
+                  {selectedToken && (
+                    <span className="ml-2 inline-flex rounded-full bg-gray-200 px-2 py-0.5 dark:bg-gray-700">
+                      <img
+                        src={NETWORK_ICONS[selectedSymbol]}
+                        alt={selectedSymbol}
+                        title={selectedSymbol}
+                        className="inline-block h-3.5 w-3.5"
+                      />
+                    </span>
+                  )}
+                </span>
               </div>
               <X size={22} onClick={() => { setShowAccount(false); }} className="text-gray-600 cursor-pointer" />
             </div>
-            <div className="flex flex-col items-center mt-2 gap-1">
-              <div className="w-full md:w-1/2 text-[8px] font-body p-2"><CryptoChart cryptoId={selectedSymbol} /></div>
+            <div className="wallet-chart-shell flex flex-col items-center mt-2 gap-1">
+              <div className="w-full"><CryptoChart cryptoId={selectedSymbol} /></div>
             </div>
-            <div className="flex items-center w-full px-6 py-4 border-b-2 border-red-500">
-              <Wallet className="mr-2 text-gray-500" />
-              <span className="text-lg font-semibold">Holdings</span>
-            </div>
-            <div className="flex flex-col items-center mt-2 gap-1">
+            <div className="wallet-detail-balance flex flex-col items-center mt-2 gap-1">
               <div className="flex items-center gap-2 max-h-[50px] min-h-[50px]">
                 <span
                   className="text-lg text-gray-900 dark:text-white font-semibold"
                   style={{ minWidth: selectedBalance !== null ? `${selectedBalance.toString().length}ch` : "6ch", display: "inline-block" }}
                 >
-                  <span className="mr-2">{selectedSymbol}</span>
+                  <span className="mr-2">{selectedToken?.symbol || selectedSymbol}</span>
                   {showMnemonic ? (
                     selectedBalance !== null ? selectedBalance : "Loading..."
                   ) : (
@@ -1211,18 +1982,18 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </div>
               <div className="text-xs text-gray-400">Balance</div>
             </div>
-            <div className="mt-6 flex flex-col sm:flex-row justify-center items-stretch gap-2">
-              <Button className="w-auto ml-2 mr-2" onClick={() => setShowQR(true)}>
+            <div className="wallet-detail-actions mt-6 grid grid-cols-3 gap-3 px-4">
+              <Button className="wallet-action-button" onClick={() => setShowQR(true)}>
                 <QrCode className="mr-2 h-4 w-4" /> Receive
               </Button>
 
 
-              <Button className="w-auto ml-2 mr-2" onClick={() => setShowSendModal(true)}>
+              <Button className="wallet-action-button" onClick={() => setShowSendModal(true)}>
                 <Send className="ml-2 mr-2 h-4 w-4" /> Send
               </Button>
 
               <Button
-                className="w-auto ml-2 mr-2"
+                className="wallet-action-button"
                 asChild
               >
                 <a
@@ -1254,6 +2025,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 chain={selectedSymbol}
                 fromAddress={addresses[selectedSymbol]}
                 balance={selectedBalance || 0}
+                token={selectedToken}
                 onSuccess={(txid) => {
                   console.log("TX success:", txid);
                   fetchBalances(addresses);
@@ -1262,13 +2034,13 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               />
             )}
             <Dialog open={showQR} onOpenChange={setShowQR}>
-              <DialogContent className="bg-gold-cardside w-full md:w-4/5 text-center text-black dark:text-white">
+              <DialogContent className="wallet-receive-modal bg-gold-cardside w-full max-w-md text-center text-black dark:text-white">
                 <DialogHeader>
                   <DialogTitle>
-                    Receive {selectedSymbol}
+                    Receive {selectedToken?.symbol || selectedSymbol}
                   </DialogTitle>
                   <DialogDescription>
-                    Only send {selectedSymbol} ({selectedSymbol.toUpperCase() === "EVM" ? "including ERC20 tokens" : "native coin only"}) to this address.
+                    Only send {selectedToken?.symbol || selectedSymbol} on the {selectedSymbol} network to this address.
                     <br />
                     Sending unsupported coins or tokens may result in permanent loss.
                     <br />
@@ -1280,7 +2052,9 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 </DialogHeader>
                 {selectedSymbol && (
                   <div className="flex flex-col items-center gap-4 mt-4">
-                    <QRCode value={addresses[selectedSymbol]} size={185} />
+                    <div className="wallet-qr-frame">
+                      <QRCode value={addresses[selectedSymbol]} size={185} />
+                    </div>
                     <button
                       type="button"
                       className="p-1 rounded hover:bg-gray-200 dark:hover:bg-gray-700"
@@ -1291,7 +2065,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     >
                       <Copy size={32} />
                     </button>
-                    <div className="text-xs font-mono break-all">{addresses[selectedSymbol]}</div>
+                    <div className="wallet-receive-address text-xs font-mono break-all">{addresses[selectedSymbol]}</div>
                   </div>
                 )}
               </DialogContent>
@@ -1301,9 +2075,9 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       )}
 
       {listAccounts && (
-        <Card className="bg-gold-cardside w-full sm:max-w-none sm:p-0 border border-gray-800 backdrop-blur-md rounded-none">
-          <CardContent className="card min-h-[700px] p-0 space-y-5">
-            <div className="flex justify-between items-center p-4">
+        <Card className="wallet-workspace bg-gold-cardside w-full sm:p-0 border border-gray-800 backdrop-blur-md rounded-none">
+          <CardContent className="wallet-accounts card min-h-[700px] p-0 space-y-5">
+            <div className="wallet-page-header flex justify-between items-center p-4">
               {/* Far left aligned */}
               <div className="flex-1 flex justify-start items-center">
                 <span className="font-semibold text-2xl">Accounts</span>
@@ -1345,7 +2119,8 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                           } else {
                             setMnemonic(decrypted);
                             const addrMap = await deriveAddresses(decrypted);
-                            await fetchBalances(addrMap);
+                            setBalances(null);
+                            void fetchBalances(addrMap);
                           }
                         } catch (e) {
                           setError("Failed to load account.");
@@ -1399,100 +2174,66 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
 
       {showConnectionPanel && connectionRequest && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-60">
-          <div className="bg-white dark:bg-gray-900 rounded-lg shadow-lg p-6 w-full max-w-md">
-            <h2 className="text-xl font-semibold mb-2">Connection Request</h2>
-            <p className="mb-4 text-gray-700 dark:text-gray-300">
-              A dApp is requesting to connect to your wallet.
+          <div className="max-h-[90vh] w-11/12 max-w-md overflow-y-auto rounded-2xl bg-white p-6 shadow-lg dark:bg-gray-900">
+            <RequestIdentity
+              name={connectionRequest.appName}
+              origin={connectionRequest.event.origin || connectionRequest.appUrl}
+              iconUrl={connectionRequest.appIcon}
+              action="connect to your wallet"
+            />
+            <p className="mt-4 text-center text-sm text-gray-600 dark:text-gray-300">
+              Only your selected public address will be shared. The application cannot access your private keys.
             </p>
+            <div className="my-5 rounded-xl border border-gray-200 p-3 text-sm dark:border-gray-700">
+              {connectionRequest.appUrl && connectionRequest.appUrl !== connectionRequest.event.origin && (
+                <div className="mb-1 break-all">
+                  <span className="font-semibold">Website: </span>
+                  {connectionRequest.appUrl}
+                </div>
+              )}
+              <div>
+                <span className="font-semibold">Network: </span>
+                {connectionRequest.network}
+              </div>
+              {connectionRequest.description && (
+                <div className="mt-2 text-gray-600 dark:text-gray-300">
+                  {connectionRequest.description}
+                </div>
+              )}
+            </div>
             <div className="mb-4">
               <div className="font-semibold mb-1">Select Account</div>
-              <ul className="space-y-2">
-                {accounts.map((acc, idx) => (
-                  <li key={acc}>
-                    <Button
-                      variant={accountId === acc ? "default" : "outline"}
-                      className="w-full flex justify-between items-center"
-                      onClick={() => {
-                        setAccountId(acc);
-                        setLastOpenedAccountId(acc);
-                        localStorage.setItem("lastOpenedAccountId", acc);
-                      }}
-                    >
-                      <span>
-                        {acc.charAt(0).toUpperCase() + acc.slice(1)}
-                      </span>
-                      {accountId === acc && <span className="ml-2 text-green-500">Selected</span>}
-                    </Button>
-                  </li>
-                ))}
-              </ul>
+              <Select
+                value={connectionAccountId}
+                onValueChange={setConnectionAccountId}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue placeholder="Select an account" />
+                </SelectTrigger>
+                <SelectContent>
+                  {accounts.map(acc => (
+                    <SelectItem key={acc} value={acc}>
+                      {acc.charAt(0).toUpperCase() + acc.slice(1)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
-            <div className="flex justify-end gap-2 mt-4">
+            <div className="grid grid-cols-2 gap-3 mt-4">
               <Button
                 variant="outline"
                 onClick={() => {
-                  setShowConnectionPanel(false);
-                  setConnectionRequest(null);
-                  setMode("dashboard");
-                  // Optionally, send a rejection message to the dApp
-                  if (connectionRequest?.event?.source) {
-                    (connectionRequest.event.source as Window).postMessage(
-                      { type: "NOPE_CONNECTION_REJECTED" },
-                      connectionRequest.event.origin || "*"
-                    );
-                  }
+                  (window as any).__NOPEWALLET_CANCEL_CONNECTION__?.();
                 }}
               >
                 Cancel
               </Button>
               <Button
-                onClick={async () => {
-                  // Find selected account index
-                  const idx = accounts.findIndex(acc => acc === accountId);
-                  // Send index back to opener (or parent)
-                  if (connectionRequest?.event?.source) {
-                    // Use "*" if origin is falsy, "null", or empty string
-                    const targetOrigin =
-                      connectionRequest.event.origin && connectionRequest.event.origin !== "null" && connectionRequest.event.origin !== ""
-                        ? connectionRequest.event.origin
-                        : "*";
-                    (connectionRequest.event.source as Window).postMessage(
-                      { type: "NOPE_CONNECTION_APPROVED", accountIndex: idx },
-                      targetOrigin
-                    );
-                    setCurrentAccIndex(idx);
-                  }
-                  setShowConnectionPanel(false);
-                  setConnectionRequest(null);
-                  setAccountId(accountId);
-                  setLastOpenedAccountId(accountId);
-                  localStorage.setItem("lastOpenedAccountId", accountId ?? "");
-                  setListAccounts(false);
-                  setError(null);
-                  setLoading(true);
-                  try {
-                    const decrypted = SecureWallet.loadMnemonic(accountId, masterPassword);
-                    if (!decrypted) {
-                      setError("Invalid password or wallet not found.");
-                      setAddresses(null);
-                      setBalances(null);
-                      setMnemonic("");
-                    } else {
-                      const mnemonicValue = await decrypted;
-                      setMnemonic(mnemonicValue!);
-                      const addrMap = await deriveAddresses(mnemonicValue!);
-                      await fetchBalances(addrMap);
-                    }
-                  } catch (e) {
-                    setError("Failed to load account.");
-                    setAddresses(null);
-                    setBalances(null);
-                    setMnemonic("");
-                  } finally {
-                    setLoading(false);
-                  }
+                onClick={() => {
+                  const idx = accounts.findIndex(acc => acc === connectionAccountId);
+                  if (idx >= 0) (window as any).__NOPEWALLET_CONFIRM_CONNECTION__?.(idx);
                 }}
-                disabled={accountId == null}
+                disabled={!connectionAccountId}
               >
                 Connect
               </Button>
@@ -1501,14 +2242,15 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         </div>
       )}
 
-      {mode === "dashboard" && addresses && balances && !showSettings && !showAccount && !listAccounts && !showSignPanel && !showConnectionPanel && !connectionRequest && (
-        <Card className="bg-gold-cardside w-full max-w-none p-0 border border-gray-800 backdrop-blur-md rounded-none">
+      {mode === "dashboard" && addresses && !showSettings && !showAccount && !listAccounts && !showSignPanel && !showConnectionPanel && !connectionRequest && (
+        <Card className="wallet-workspace wallet-dashboard bg-gold-cardside w-full p-0 border border-gray-800 backdrop-blur-md rounded-none">
           {showSendModal && (
             <SendCrypto
               accountId={accountId || ""}
               chain={selectedSymbol}
               fromAddress={addresses[selectedSymbol]}
               balance={selectedBalance || 0}
+              token={selectedToken}
               onSuccess={(txid) => {
                 console.log("TX success:", txid);
                 fetchBalances(addresses);
@@ -1517,7 +2259,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
             />
           )}
           <CardContent className="card space-y-5 p-0">
-            <div className="flex justify-between items-center mb-2">
+            <div className="wallet-topbar flex justify-between items-center mb-2">
               {/* Far left aligned */}
               <div className="flex-1 flex justify-start items-center hidden md:block">
                 <TickerSafeLogo showText={false} colorClass='text-zinc-600 dark:text-gray-400' />
@@ -1550,13 +2292,14 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                   <DropdownMenuContent align="end">
                     <DropdownMenuLabel>Scan and Send</DropdownMenuLabel>
                     <DropdownMenuSeparator />
-                    {Object.entries(balances)
+                    {Object.entries(balances ?? {})
                       .filter(([symbol, data]) => (data.balance ?? 0) > 0 || (symbol === "TRX" && data.trc20_tokens && Number(data.trc20_tokens) > 0))
                       .map(([symbol, data]) => (
                         <DropdownMenuItem
                           key={symbol}
                           onSelect={() => {
                             setSelectedSymbol(symbol);
+                            setSelectedToken(null);
                             setShowAccount(false);
                             setSelectedBalance(data.balance ?? null);
                             setSelectedUSD(data.usd ?? null);
@@ -1590,16 +2333,69 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                           </span>
                         </DropdownMenuItem>
                       ))}
+                    {Object.entries(balances ?? {}).flatMap(([network, data]) =>
+                      (data.tokens ?? [])
+                        .map(token => withKnownTokenMetadata(network, token))
+                        .filter(token =>
+                          token.balance > 0 &&
+                          token.contract_address &&
+                          token.decimals !== undefined &&
+                          !(network === "TRX" &&
+                            token.symbol.toUpperCase() === "USDT" &&
+                            data.trc20_tokens)
+                        )
+                        .map(token => (
+                          <DropdownMenuItem
+                            key={`quick-${network}-${token.symbol}-${token.contract_address}`}
+                            onSelect={() => {
+                              setSelectedSymbol(network);
+                              setSelectedToken({
+                                symbol: token.symbol,
+                                balance: token.balance,
+                                usd: token.usd,
+                                contractAddress: token.contract_address!,
+                                decimals: token.decimals!,
+                              });
+                              setSelectedBalance(token.balance);
+                              setSelectedUSD(token.usd ?? null);
+                              setShowAccount(false);
+                              setShowSendModal(true);
+                            }}
+                          >
+                            <span className="flex items-center gap-2 w-full">
+                              {token.symbol.toUpperCase() === "USDT" ? (
+                                <img src="/cryptos/tether-usdt-logo.svg" alt="USDT" className="w-4 h-4" />
+                              ) : (
+                                <span className="wallet-token-icon wallet-token-icon-small" aria-hidden="true">
+                                  {token.symbol.slice(0, 1).toUpperCase()}
+                                </span>
+                              )}
+                              <span>{token.symbol}</span>
+                              <img
+                                src={NETWORK_ICONS[network]}
+                                alt={network}
+                                title={network}
+                                className="h-3.5 w-3.5"
+                              />
+                              <span className="ml-auto text-xs text-gray-500">
+                                {token.balance.toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                              </span>
+                            </span>
+                          </DropdownMenuItem>
+                        ))
+                    )}
                     {/* Special case for USDT (TRC20) */}
-                    {balances.TRX && balances.TRX.trc20_tokens && Number(balances.TRX.trc20_tokens) > 0 && (
+                    {balances?.TRX && balances.TRX.trc20_tokens && Number(balances.TRX.trc20_tokens) > 0 && (
                       <DropdownMenuItem
                         key="USDT_TRC20"
                         onSelect={() => {
-                          setSelectedSymbol("TRX");
-                          setShowAccount(true);
-                          setSelectedBalance(Number(balances.TRX.trc20_tokens));
-                          setSelectedUSD(Number(balances.TRX.trc20_tokens));
-                          setDecryptedMnemonic(decryptedMnemonic);
+                          openTokenAsset("TRX", {
+                            symbol: "USDT",
+                            balance: Number(balances.TRX.trc20_tokens),
+                            usd: Number(balances.TRX.trc20_tokens),
+                            decimals: TRON_USDT_DECIMALS,
+                            contractAddress: TRON_USDT_CONTRACT,
+                          });
                         }}
                       >
                         <span className="flex items-center gap-2">
@@ -1619,21 +2415,27 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </div>
             </div>
             {/* Total USD balance */}
-            <div className="flex justify-center items-center mb-4 px-2">
-              <span className="text-2xl font-bold ">
-                $
-                {Object.values(balances)
-                  .reduce((sum, data) => {
-                    const usd = data.usd ?? 0;
-                    const usdt = data.trc20_tokens ? Number(data.trc20_tokens) : 0;
-                    return sum + usd + usdt;
-                  }, 0)
-                  .toFixed(2)}
-              </span>
+            <div className="wallet-balance-card flex justify-between items-center mb-4 px-2">
+              <div>
+                <span className="wallet-eyebrow">Total portfolio value</span>
+                <span className="wallet-total-balance block">
+                  $
+                  {balances ? Object.values(balances)
+                    .reduce((sum, data) => {
+                      const usd = data.usd ?? 0;
+                      const tokenUsd = data.tokens_usd ?? (
+                        data.trc20_tokens ? Number(data.trc20_tokens) : 0
+                      );
+                      return sum + usd + tokenUsd;
+                    }, 0)
+                    .toFixed(2) : "—"}
+                </span>
+                <span className="wallet-balance-caption">Across all supported networks</span>
+              </div>
               <Button
                 variant="ghost"
                 onClick={() => fetchBalances(addresses)}
-                className="text-gray-600 hover:"
+                className="wallet-refresh-button text-gray-600 hover:"
               >
                 <RefreshCw
                   size={16}
@@ -1641,7 +2443,29 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 />
               </Button>
             </div>
-            {Object.entries(balances)
+            {!balances && refreshing && (
+              <div className="wallet-balance-loading" aria-label="Loading balances">
+                {[0, 1, 2, 3, 4].map(item => (
+                  <div key={item} className="wallet-asset-row wallet-asset-skeleton">
+                    <div className="wallet-skeleton-icon" />
+                    <div className="wallet-skeleton-lines">
+                      <span />
+                      <span />
+                    </div>
+                    <div className="wallet-skeleton-value" />
+                  </div>
+                ))}
+              </div>
+            )}
+            {!balances && !refreshing && (
+              <div className="wallet-balance-empty">
+                Balance data is temporarily unavailable.
+                <Button variant="outline" size="sm" onClick={() => fetchBalances(addresses)}>
+                  Retry
+                </Button>
+              </div>
+            )}
+            {Object.entries(balances ?? {})
               .sort(([, a], [, b]) => (b.usd ?? 0) - (a.usd ?? 0))
               .flatMap(([symbol, data]) => {
                 // For TRX, also show USDT (TRC20) as a separate row if present
@@ -1651,8 +2475,8 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     (
                       <div
                         key={symbol}
-                        onClick={() => { setSelectedSymbol(symbol); setShowAccount(true); setSelectedBalance(data.balance ?? null); setSelectedUSD(data.usd ?? null); setDecryptedMnemonic(decryptedMnemonic) }}
-                        className="bg-gold-cardback p-3 border border-gray-700"
+                        onClick={() => openNetworkAsset(symbol, data.balance ?? 0, data.usd)}
+                        className="wallet-asset-row bg-gold-cardback p-3 border border-gray-700"
                       >
                         <div className="flex justify-between items-center">
                           <div>
@@ -1709,8 +2533,14 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     (
                       <div
                         key="USDT_TRC20"
-                        onClick={() => { setSelectedSymbol(symbol); setShowAccount(true); setSelectedBalance(Number(data.trc20_tokens) ?? null); setSelectedUSD(Number(data.trc20_tokens) ?? null); setDecryptedMnemonic(decryptedMnemonic) }}
-                        className="bg-gold-cardback p-3 border border-gray-700"
+                        onClick={() => openTokenAsset(symbol, {
+                          symbol: "USDT",
+                          balance: Number(data.trc20_tokens),
+                          usd: Number(data.trc20_tokens),
+                          decimals: TRON_USDT_DECIMALS,
+                          contractAddress: TRON_USDT_CONTRACT,
+                        })}
+                        className="wallet-asset-row bg-gold-cardback p-3 border border-gray-700"
                       >
                         <div className="flex justify-between items-center">
                           <div>
@@ -1726,10 +2556,13 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                               </sup>
                             </span>
                             <p className="text-sm text-gray-400">
-                              {/* No price for USDT, it's always $1 */}
-                              <span className="text-[12px] text-gray-400">
-                                @ $1.00
-                              </span>
+                              <img
+                                src={NETWORK_ICONS.TRX}
+                                alt="TRX"
+                                title="Tron"
+                                className="inline-block h-4 w-4 mr-2"
+                              />
+                              <span className="text-[12px] text-gray-400">@ $1.00</span>
                             </p>
                           </div>
                           <div className="flex flex-col items-end gap-1">
@@ -1764,14 +2597,22 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                         </p>
                       </div>
                     ),
+                    ...(data.tokens ?? [])
+                      .map(token => withKnownTokenMetadata(symbol, token))
+                      .filter(token =>
+                        token.balance > 0 &&
+                        token.symbol.toUpperCase() !== "USDT"
+                      )
+                      .map(token => renderTokenAssetRow(symbol, token)),
                   ];
                 }
                 // Default row for all other tokens
-                return (
+                return [
+                  (
                   <div
                     key={symbol}
-                    onClick={() => { setSelectedSymbol(symbol); setShowAccount(true); setSelectedBalance(data.balance ?? null); setSelectedUSD(data.usd ?? null); setDecryptedMnemonic(decryptedMnemonic) }}
-                    className="bg-gold-cardback p-3 border border-gray-700"
+                    onClick={() => openNetworkAsset(symbol, data.balance ?? 0, data.usd)}
+                    className="wallet-asset-row bg-gold-cardback p-3 border border-gray-700"
                   >
                     <div className="flex justify-between items-center cursor-pointer">
                       <div>
@@ -1834,19 +2675,17 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                       </span>
                     </p>
                   </div>
-                );
+                  ),
+                  ...(data.tokens ?? [])
+                    .filter(token => token.balance > 0)
+                    .map(token => renderTokenAssetRow(symbol, token)),
+                ];
               })}
-
-            <Button
-              onClick={logout}
-              className="w-auto mt-4"
-            >
-              <Lock size={16} className="mr-2" /> Lock Wallet
-            </Button>
+            <div className="h-16" aria-hidden="true" />
+            <div className="wallet-offers"></div>
           </CardContent>
         </Card>
       )}
-
     </div>
   );
 }

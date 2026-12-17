@@ -1,7 +1,7 @@
 # Nopewallet
 
 Nopewallet is a simple, secure, open-source, multi-chain cryptocurrency wallet built with **Next.js**, **Shadcn/UI**, and **Node.js**.  
-All private keys are encrypted and stored locally in the browser, ensuring full client-side custody. Nopewallet supports **Solana**, **Ethereum**, **BNB Smart Chain**, **Tron**, **Polygon**, and **Bitcoin**, and is fully extensible with custom tokens and data sources. 
+All private keys are encrypted and stored locally in the browser, ensuring full client-side custody. Nopewallet supports **Solana**, **Ethereum**, **BNB Smart Chain**, **Tron**, **Polygon**, and **Bitcoin**, and is fully extensible with custom tokens and data sources.
 
 ---
 
@@ -13,7 +13,6 @@ All private keys are encrypted and stored locally in the browser, ensuring full 
 - [Data & Privacy](#data--privacy)
 - [Getting Started](#getting-started)
 - [Usage](#usage)
-- [Purpose](#purpose)
 - [Contribution](#contribution)
 - [Roadmap](#roadmap)
 - [License](#license)
@@ -23,11 +22,10 @@ All private keys are encrypted and stored locally in the browser, ensuring full 
 ## Features
 
 - **Client-side key storage:** WebAuthn biometric unlock and AES-GCM encryption.
-- **Multi-chain support:** Solana, Ethereum, BNB, Tron, Polygon, Bitcoin.
-- **Native and token transactions:** Send and receive native coins and EVM tokens.
+- **Multi-chain support:** Solana, Ethereum, BNB, Polygon, Bitcoin.
+- **Native and token transactions:** Send native coins and discovered ERC-20, SPL, and TRC-20 tokens.
 - **Custom token support:** Add your own ERC-20 contracts.
 - **Real-time market data:** Powered by Paynope.
-- **Live wallet in production:** [https://nopewallet.com](https://nopewallet.com)
 
 ---
 
@@ -44,18 +42,9 @@ Nopewallet is designed as a modular, minimal, and fully client-side application:
   Supports exporting/importing encrypted vault backups.
 
 - **Send Component:**  
-  Sends native coins or EVM tokens.  
-  Supports dynamic token loading from a database or custom contract list.
-
-- **Backup and Recovery Component:**  
-  Move wallets between the browsers.  
-  Export `localStorage` data into a password protected downloadable JSON file.  
-  Import the `localStorage` data to recover your wallets.  
-
-- **Wallet Connection and Signing Messages:**  
-  The connection module and signing custom message.  
-  Example JS file at `/public/examples/test-conn.html`  
-  
+  Signs native and token transactions in the browser.  
+  The server relays signed EVM and Solana transactions without receiving mnemonics or private keys.  
+  Supports token metadata supplied by the balance service.
 
 **Tech Stack:**
 
@@ -101,11 +90,11 @@ Nopewallet is designed as a modular, minimal, and fully client-side application:
    npm install --legacy-peer-deps
    ```
 
-3. **Get an Infura API key**  
-   To send EVM coins (Ethereum, Polygon, BNB, etc.), you need an Infura API key.  
-   - Visit [MetaMask Infura](https://developer.metamask.io/) to obtain your API key.
-   - Set the key in your environment variables as `INFURA_API_KEY`.
-   - Feel free to use Paynope.com Balance and History endpoints (for now till we require a free API key)
+3. **Configure RPC endpoints (optional)**  
+   Public RPC fallbacks are included. For production, configure dedicated endpoints with
+   `ETH_RPC_URL`, `BNB_RPC_URL`, `AVAX_RPC_URL`, `BASE_RPC_URL`, `POL_RPC_URL`, and
+   `SOLANA_RPC_URL`. Use `NEXT_PUBLIC_ETH_RPC_URL` and `NEXT_PUBLIC_SOLANA_RPC_URL`
+   when the browser must use different read-only endpoints.
 
 4. **Run development server**
    ```bash
@@ -129,12 +118,6 @@ Nopewallet is designed as a modular, minimal, and fully client-side application:
 - Send/receive coins and tokens.
 - (Optional) Connect your own data source for market prices and charts.
 - Backup encrypted vault locally for safekeeping.
-
----
-
-## Purpose 
-**Why we built Nopewallet?** Lack of Easy to Integrate Nextjs Multi-chain Wallet  
-We are working on [Paynope](https://paynope.com/), a crypto payment gateway, and found it challenging to find a simple, secure, and open-source web wallet that we could easily integrate into our platform. Most existing wallets were either too complex, had backend dependencies, or lacked transparency. This motivated us to create Nopewallet, a wallet that meets our needs and can be used by others as well. We have open-sourced the project to contribute to the community and promote secure, user-controlled asset management.
 
 ---
 
@@ -170,11 +153,7 @@ Contributions are welcome!
 - [x] Multi-chain wallet (Solana, Ethereum, BNB, Tron, Polygon, Bitcoin)
 - [x] Client-side encryption & WebAuthn unlock
 - [x] ERC-20 token support
-- [x] Sending ETH, BNB, SOL, TRX, MATIC
-- [x] QR Code reader to send crypto
 - [x] Real-time charts and prices (Paynope integration)
-- [x] Connection to wallet and signing custom message
-- [ ] Sending Bitcoin
 - [ ] Browser extension version
 - [ ] Additional chain integrations (e.g., Avalanche)
 - [ ] Mobile-optimized interface
@@ -184,5 +163,5 @@ Contributions are welcome!
 
 ## License
 
-MIT License © 2025 Paynope Team
+MIT License © 2025 Nopewallet Team
 

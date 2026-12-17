@@ -1,16 +1,19 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import * as bip39 from "bip39";
-import * as bitcoin from "bitcoinjs-lib";
 import * as bip32Factory from "bip32";
 import hdkey from "hdkey";
 import * as ecc from '@bitcoinerlab/secp256k1';
-import nacl from "tweetnacl";
-import bs58 from "bs58";
-import * as btc from "bitcoinjs-lib"; // BTC optional for future
 import { ethers } from "ethers";
-import { Keypair, Connection, Transaction, SystemProgram, sendAndConfirmTransaction, PublicKey } from "@solana/web3.js";
+import { Keypair, Connection, Transaction, SystemProgram, PublicKey } from "@solana/web3.js";
+import {
+  createAssociatedTokenAccountInstruction,
+  createTransferCheckedInstruction,
+  getAccount,
+  getAssociatedTokenAddressSync,
+  getMint,
+} from "@solana/spl-token";
 import { SecureWallet } from "./secureWallet";
 import { TronWeb } from "tronweb";
 import { derivePath } from "ed25519-hd-key";
@@ -40,11 +43,31 @@ import { Button } from "@/components/ui/button";
 
 const bip32 = bip32Factory.default(ecc);
 
+export type WalletToken = {
+  symbol: string;
+  balance: number;
+  decimals: number;
+  contractAddress: string;
+  usd?: number;
+};
+
+const NETWORK_NAMES: Record<string, string> = {
+  BTC: "Bitcoin",
+  ETH: "Ethereum",
+  BNB: "BNB Smart Chain",
+  AVAX: "Avalanche C-Chain",
+  SOL: "Solana",
+  TRX: "Tron",
+  BASE: "Base",
+  POL: "Polygon",
+};
+
 interface Props {
   accountId: string;
-  chain: string; // "ETH", "BNB", "AVAX", "BASE", "SOL", "TRX"
+  chain: string;
   fromAddress: string;
   balance: number;
+  token?: WalletToken | null;
   onSuccess?: (txid: string) => void;
   onClose?: () => void;
 }
@@ -54,6 +77,7 @@ export default function SendCrypto({
   chain,
   fromAddress,
   balance,
+  token = null,
   onSuccess,
   onClose,
 }: Props) {
@@ -69,6 +93,9 @@ export default function SendCrypto({
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [successTransfer, setSuccessTransfer] = useState(false);
   const [waiting, setWaiting] = useState(false);
+  const sendInProgressRef = useRef(false);
+  const unlockInProgressRef = useRef(false);
+  const assetSymbol = token?.symbol || chain;
   // ----------------------------------------
   // PRIVATE KEY DERIVATION (ALL CHAINS)
   // ----------------------------------------
@@ -85,7 +112,7 @@ export default function SendCrypto({
     
 
     if (["ETH", "BNB", "AVAX", "BASE", "POL"].includes(chain)) {
-      const wallet = ethers.Wallet.fromMnemonic(mnemonic);
+      const wallet = ethers.Wallet.fromMnemonic(mnemonic, "m/44'/60'/0'/0/0");
       return wallet.privateKey;
     }
 
@@ -109,87 +136,271 @@ export default function SendCrypto({
   // ----------------------------------------
   // SEND EVM
   // ----------------------------------------
-  // Send the maximum possible amount minus gas fee for EVM chains
   async function sendEvm(privateKey: string) {
-    const rpc =
-      chain === "ETH"
-        ? `https://mainnet.infura.io/v3/1751485a9c7a4e58b1a2287d24372bdf`
-        : chain === "BNB"
-          ? "https://bsc-dataseed.binance.org"
-          : chain === "AVAX"
-            ? "https://api.avax.network/ext/bc/C/rpc"
-            : chain === "BASE"
-              ? "https://mainnet.base.org"
-              : chain === "POL"
-                ? "https://polygon-rpc.com"
-                : null;
-
-    if (!rpc) throw new Error("Invalid EVM chain");
-
-    const provider = new ethers.providers.JsonRpcProvider(rpc);
-    const signer = new ethers.Wallet(privateKey, provider);
-
-    // Fetch the correct chainId from the provider
-    const { chainId } = await provider.getNetwork();
-
-    let valueToSend = ethers.utils.parseEther(amount);
-
-    // If user wants to send "max", deduct gas fee from balance
-    if (
-      amount === balance.toString() ||
-      Math.abs(Number(amount) - balance) < 1e-8 // floating point tolerance
-    ) {
-      const gasPrice = await provider.getGasPrice();
-      // Estimate gas limit for a simple transfer
-      const estimate = await provider.estimateGas({
-        to: recipient,
-        from: fromAddress,
-        value: ethers.utils.parseEther(amount),
-      });
-      const fee = gasPrice.mul(estimate);
-
-      const walletBalance = await provider.getBalance(fromAddress);
-
-      // Only send the max possible after fee
-      if (walletBalance.gt(fee)) {
-        valueToSend = walletBalance.sub(fee);
-      } else {
-        throw new Error("Insufficient balance for gas fee");
-      }
+    const rpcUrls: Record<string, string> = {
+      ETH:
+        process.env.NEXT_PUBLIC_ETH_RPC_URL ||
+        "https://ethereum-rpc.publicnode.com",
+      BNB: "https://bsc-rpc.publicnode.com",
+      AVAX: "https://avalanche-c-chain-rpc.publicnode.com",
+      BASE: "https://base-rpc.publicnode.com",
+      POL: "https://polygon-bor-rpc.publicnode.com",
+    };
+    const chainIds: Record<string, number> = {
+      ETH: 1,
+      BNB: 56,
+      AVAX: 43114,
+      BASE: 8453,
+      POL: 137,
+    };
+    const rpc = rpcUrls[chain];
+    const expectedChainId = chainIds[chain];
+    if (!rpc || !expectedChainId) throw new Error("Invalid EVM chain");
+    if (!ethers.utils.isAddress(recipient)) {
+      throw new Error("Invalid recipient address");
     }
 
-    console.log(`Sending ${ethers.utils.formatEther(valueToSend)} ${chain} from ${fromAddress} to ${recipient} on chainId ${chainId}`);
-
-    const tx = await signer.sendTransaction({
-      to: recipient,
-      value: valueToSend,
-      chainId,
+    const provider = new ethers.providers.JsonRpcProvider(rpc, {
+      chainId: expectedChainId,
+      name: chain,
     });
+    const signer = new ethers.Wallet(privateKey, provider);
+    if (signer.address.toLowerCase() !== fromAddress.toLowerCase()) {
+      throw new Error("The unlocked wallet does not match the sending address");
+    }
+    const { chainId } = await provider.getNetwork();
+    if (chainId !== expectedChainId) {
+      throw new Error("The RPC returned a different network");
+    }
+    const wantsMax = amount === "max" || amount === balance.toString();
+    let transactionRequest: ethers.providers.TransactionRequest;
+    const gasPrice = await provider.getGasPrice();
+    let gasLimit: ethers.BigNumber;
 
-    return tx.hash;
+    if (token) {
+      if (!ethers.utils.isAddress(token.contractAddress)) {
+        throw new Error("Invalid token contract address");
+      }
+      const erc20 = new ethers.Contract(
+        token.contractAddress,
+        [
+          "function decimals() view returns (uint8)",
+          "function balanceOf(address) view returns (uint256)",
+          "function transfer(address,uint256) returns (bool)",
+        ],
+        signer,
+      );
+      const [onChainDecimals, tokenBalance] = await Promise.all([
+        erc20.decimals() as Promise<number>,
+        erc20.balanceOf(fromAddress) as Promise<ethers.BigNumber>,
+      ]);
+      if (onChainDecimals !== token.decimals) {
+        throw new Error("Token metadata does not match the contract");
+      }
+      let tokenUnits: ethers.BigNumber;
+      try {
+        tokenUnits = wantsMax
+          ? tokenBalance
+          : ethers.utils.parseUnits(amount, token.decimals);
+      } catch {
+        throw new Error(`Invalid ${token.symbol} amount`);
+      }
+      if (tokenUnits.lte(0)) throw new Error("Amount must be greater than zero");
+      if (tokenBalance.lt(tokenUnits)) {
+        throw new Error(`Insufficient ${token.symbol} balance`);
+      }
+      transactionRequest = await erc20.populateTransaction.transfer(
+        recipient,
+        tokenUnits,
+      );
+      gasLimit = await provider.estimateGas({
+        ...transactionRequest,
+        from: fromAddress,
+      });
+      const nativeBalance = await provider.getBalance(fromAddress);
+      if (nativeBalance.lt(gasPrice.mul(gasLimit))) {
+        throw new Error(`Insufficient ${chain} balance for the token transfer fee`);
+      }
+    } else {
+      const walletBalance = await provider.getBalance(fromAddress);
+      gasLimit = await provider.estimateGas({
+        to: recipient,
+        from: fromAddress,
+        value: 0,
+      });
+      const gasFee = gasPrice.mul(gasLimit);
+      let valueToSend: ethers.BigNumber;
+      if (wantsMax) {
+        if (walletBalance.lte(gasFee)) {
+          throw new Error("Insufficient balance for gas fee");
+        }
+        valueToSend = walletBalance.sub(gasFee);
+      } else {
+        try {
+          valueToSend = ethers.utils.parseEther(amount);
+        } catch {
+          throw new Error(`Invalid ${chain} amount`);
+        }
+        if (valueToSend.lte(0)) throw new Error("Amount must be greater than zero");
+        if (walletBalance.lt(valueToSend.add(gasFee))) {
+          throw new Error("Insufficient balance for the transfer and gas fee");
+        }
+      }
+      transactionRequest = { to: recipient, value: valueToSend };
+    }
+
+    const populated = await signer.populateTransaction({
+      ...transactionRequest,
+      chainId: expectedChainId,
+      gasPrice,
+      gasLimit,
+    });
+    const signedTransaction = await signer.signTransaction(populated);
+    const res = await fetch("/api/evm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chain, signedTransaction }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "EVM transaction failed");
+
+    return data.hash as string;
   }
 
   // ----------------------------------------
   // SEND SOLANA
   // ----------------------------------------
-  // Instead of sending directly from frontend, call backend API
   async function sendSolana(keypair: Keypair) {
+    if (keypair.publicKey.toBase58() !== fromAddress) {
+      throw new Error("The unlocked wallet does not match the sending address");
+    }
+    const connection = new Connection(
+      process.env.NEXT_PUBLIC_SOLANA_RPC_URL ||
+        "https://api.mainnet-beta.solana.com",
+      "confirmed",
+    );
+    let recipientPubkey: PublicKey;
+    try {
+      recipientPubkey = new PublicKey(recipient);
+    } catch {
+      throw new Error("Invalid Solana recipient address");
+    }
+    const latest = await connection.getLatestBlockhash("confirmed");
+    const transaction = new Transaction({
+      feePayer: keypair.publicKey,
+      recentBlockhash: latest.blockhash,
+    });
+
+    if (token) {
+      let mint: PublicKey;
+      try {
+        mint = new PublicKey(token.contractAddress);
+      } catch {
+        throw new Error("Invalid Solana token mint address");
+      }
+      const mintInfo = await getMint(connection, mint);
+      if (mintInfo.decimals !== token.decimals) {
+        throw new Error("Token metadata does not match the mint");
+      }
+      const source = getAssociatedTokenAddressSync(mint, keypair.publicKey);
+      const destination = getAssociatedTokenAddressSync(mint, recipientPubkey);
+      const sourceAccount = await getAccount(connection, source);
+      const destinationAccount = await connection.getAccountInfo(destination);
+      if (!destinationAccount) {
+        transaction.add(
+          createAssociatedTokenAccountInstruction(
+            keypair.publicKey,
+            destination,
+            recipientPubkey,
+            mint,
+          ),
+        );
+      }
+
+      let tokenUnits: bigint;
+      if (amount === "max" || amount === balance.toString()) {
+        tokenUnits = sourceAccount.amount;
+      } else {
+        if (!/^\d+(?:\.\d+)?$/.test(amount)) {
+          throw new Error(`Invalid ${token.symbol} amount`);
+        }
+        const [whole, fraction = ""] = amount.split(".");
+        if (fraction.length > token.decimals) {
+          throw new Error(`Too many decimal places for ${token.symbol}`);
+        }
+        const decimalScale = BigInt(`1${"0".repeat(token.decimals)}`);
+        tokenUnits =
+          BigInt(whole || "0") * decimalScale +
+          BigInt(fraction.padEnd(token.decimals, "0") || "0");
+      }
+      if (tokenUnits <= BigInt(0)) throw new Error("Amount must be greater than zero");
+      if (tokenUnits > sourceAccount.amount) {
+        throw new Error(`Insufficient ${token.symbol} balance`);
+      }
+      transaction.add(
+        createTransferCheckedInstruction(
+          source,
+          mint,
+          destination,
+          keypair.publicKey,
+          tokenUnits,
+          token.decimals,
+        ),
+      );
+    } else {
+      const parsedAmount = Number(amount);
+      const wantsMax = amount === "max" || amount === balance.toString();
+      if (!wantsMax && (!Number.isFinite(parsedAmount) || parsedAmount <= 0)) {
+        throw new Error("Amount must be greater than zero");
+      }
+      let lamports = Math.round(parsedAmount * 1e9);
+      const feeTransaction = new Transaction({
+        feePayer: keypair.publicKey,
+        recentBlockhash: latest.blockhash,
+      }).add(
+        SystemProgram.transfer({
+          fromPubkey: keypair.publicKey,
+          toPubkey: recipientPubkey,
+          lamports: 0,
+        }),
+      );
+      const fee =
+        (await connection.getFeeForMessage(
+          feeTransaction.compileMessage(),
+          "confirmed",
+        )).value ?? 5000;
+      const senderBalance = await connection.getBalance(keypair.publicKey);
+      if (wantsMax) lamports = senderBalance - fee;
+      if (lamports <= 0 || senderBalance < lamports + fee) {
+        throw new Error("Insufficient SOL for the transfer and network fee");
+      }
+      transaction.add(
+        SystemProgram.transfer({
+          fromPubkey: keypair.publicKey,
+          toPubkey: recipientPubkey,
+          lamports,
+        }),
+      );
+    }
+
+    transaction.sign(keypair);
+    const serializedTransaction = transaction
+      .serialize({ requireAllSignatures: true })
+      .toString("base64");
     const res = await fetch("/api/solana", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        mnemonic,
-        to: recipient,
-        amount,
-        accountIndex: 0,
+        serializedTransaction,
+        blockhash: latest.blockhash,
+        lastValidBlockHeight: latest.lastValidBlockHeight,
       }),
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || "Solana send failed");
-    }
     const data = await res.json();
-    return data.txid;
+    if (!res.ok) {
+      throw new Error(data.error || "Solana send failed");
+    }
+    return data.txid as string;
   }
 
   // ----------------------------------------
@@ -200,6 +411,17 @@ export default function SendCrypto({
       fullHost: "https://api.trongrid.io",
       privateKey,
     });
+
+    if (token) {
+      if (amount === "max") {
+        throw new Error("Choose an exact amount before sending this token");
+      }
+      const contract = await tronWeb.contract().at(token.contractAddress);
+      const units = ethers.utils.parseUnits(amount, token.decimals);
+      const txid = await contract.transfer(recipient, units.toString()).send();
+      if (!txid) throw new Error(`${token.symbol} send failed`);
+      return txid as string;
+    }
 
     const tx = await tronWeb.transactionBuilder.sendTrx(
       recipient,
@@ -219,6 +441,8 @@ export default function SendCrypto({
   // MASTER SEND FUNCTION
   // ----------------------------------------
   async function handleSend() {
+    if (sendInProgressRef.current) return;
+    sendInProgressRef.current = true;
     try {
       setLoading(true);
       setError(null);
@@ -229,75 +453,61 @@ export default function SendCrypto({
       }
 
       if (!mnemonic) {
-        setError("Mnemonic is required for Solana sending.");
+        setError("Unlock the wallet before sending.");
         return;
       }
 
       let resultTxid = "";
 
-      if (["ETH", "BNB", "AVAX", "BASE"].includes(chain)) {
-        // existing EVM send
+      if (["ETH", "BNB", "AVAX", "BASE", "POL"].includes(chain)) {
         const pk = await derivePrivateKey();
         resultTxid = await sendEvm(pk as string);
-        setSuccessTransfer(true);
-        setWaiting(false);       
       } else if (chain === "SOL") {
-        // --- NEW SOL SEND ---
-        const res = await fetch("/api/solana", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            mnemonic,        // server derives keypair
-            to: recipient,
-            amount: amount,
-            accountIndex: 0, // optional: supports multiple accounts
-          }),
-        });
-
-        if (!res.ok) {
-          setWaiting(false);
-          const err = await res.json();
-          throw new Error(err.error || "Solana send failed");
-        }
-
-        const data = await res.json();
-        resultTxid = data.txid;
-        setSuccessTransfer(true);
-        setWaiting(false);
+        const keypair = await derivePrivateKey();
+        resultTxid = await sendSolana(keypair as Keypair);
       } else if (chain === "TRX") {
         const pk = await derivePrivateKey();
         resultTxid = await sendTron(pk as string);
-        setSuccessTransfer(true);
-        setWaiting(false);
       } else {
         throw new Error("Unsupported chain for sending.");
       }
 
+      setSuccessTransfer(true);
+      setWaiting(false);
       setTxid(resultTxid);
       onSuccess?.(resultTxid);
     } catch (err: any) {
       console.error(err);
+      setWaiting(false);
       setError(err.message || "Send failed");
     } finally {
+      sendInProgressRef.current = false;
       setLoading(false);
     }
   }
 
   async function handlePasswordSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (unlockInProgressRef.current || loading || sendInProgressRef.current) return;
+    unlockInProgressRef.current = true;
+    setLoading(true);
     setPasswordError(null);
     try {
       const decrypted = await SecureWallet.loadMnemonic(accountId, masterPassword);
 
       if (!decrypted) {
         setPasswordError("Invalid password. Try again.");
+        setLoading(false);
         return;
       }
       setMnemonic(decrypted || "");
       setShowPasswordPrompt(false);
       // handleSend will be called in useEffect after mnemonic is set
     } catch (err: any) {
+      setLoading(false);
       setPasswordError(err.message || "Failed to unlock wallet.");
+    } finally {
+      unlockInProgressRef.current = false;
     }
   }
 
@@ -311,30 +521,51 @@ export default function SendCrypto({
   }, [mnemonic, showPasswordPrompt]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center w-screen h-screen bg-black/90">
-      <div className="w-full h-full max-w-none max-h-none bg-gold-cardside p-12 mt-[-10px] m-0 rounded-none overflow-y-auto flex flex-col justify-center">
-        <div className="flex items-center justify-between mb-4 p-4">
+    <div className="wallet-send-overlay fixed inset-0 z-50 flex items-center justify-center w-screen h-screen bg-black/70 backdrop-blur-md p-3 sm:p-6">
+      <div className="wallet-send-sheet w-full max-w-xl max-h-[94vh] bg-gold-cardside p-5 sm:p-7 m-0 rounded-2xl overflow-y-auto flex flex-col">
+        <div className="wallet-send-header flex items-center justify-between mb-5">
           <div className="flex items-center">
-            <img
-              src={
-                {
-                  BTC: "/cryptos/bitcoin-btc-logo.svg",
-                  ETH: "/cryptos/ethereum-eth-logo.svg",
-                  BNB: "/cryptos/bnb-bnb-logo.svg",
-                  AVAX: "/cryptos/avalanche-avax-logo.svg",
-                  SOL: "/cryptos/solana-sol-logo.svg",
-                  TRX: "/cryptos/tron.svg",
-                  BASE: "/cryptos/base-logo.svg",
-                  POL: "/cryptos/polygon-matic-logo.svg",
-                }[chain] || "/cryptos/walletconnect-icon.svg"
-              }
-              alt={chain}
-              title={chain}
-              className="w-8 h-8 mr-2 inline-block align-middle"
-            />
-            <span className="align-middle text-lg font-semibold">Send {chain}</span>
+            {token && token.symbol.toUpperCase() !== "USDT" ? (
+              <span className="wallet-token-icon mr-2" aria-hidden="true">
+                {token.symbol.slice(0, 1).toUpperCase()}
+              </span>
+            ) : (
+              <img
+                src={
+                  token?.symbol.toUpperCase() === "USDT"
+                    ? "/cryptos/tether-usdt-logo.svg"
+                    : {
+                      BTC: "/cryptos/bitcoin-btc-logo.svg",
+                      ETH: "/cryptos/ethereum-eth-logo.svg",
+                      BNB: "/cryptos/bnb-bnb-logo.svg",
+                      AVAX: "/cryptos/avalanche-avax-logo.svg",
+                      SOL: "/cryptos/solana-sol-logo.svg",
+                      TRX: "/cryptos/tron.svg",
+                      BASE: "/cryptos/base-logo.svg",
+                      POL: "/cryptos/polygon-matic-logo.svg",
+                    }[chain] || "/cryptos/walletconnect-icon.svg"
+                }
+                alt={assetSymbol}
+                title={assetSymbol}
+                className="w-8 h-8 mr-2 inline-block align-middle"
+              />
+            )}
+            <div>
+              <div className="align-middle text-lg font-semibold">Send {assetSymbol}</div>
+              <div className="text-[11px] text-gray-500">
+                Network: {NETWORK_NAMES[chain] || chain}
+              </div>
+            </div>
           </div>
-          <X size={22} onClick={onClose} className="text-gray-600 cursor-pointer" />
+          <button
+            type="button"
+            onClick={onClose}
+            className="wallet-icon-button"
+            aria-label="Close send form"
+            disabled={loading || waiting}
+          >
+            <X size={20} />
+          </button>
         </div>
         {waiting && !successTransfer && <div className="text-gray-600 mb-3">Waiting for confirmation...</div>}
         {error && <div className="text-red-500 mb-3">{error}</div>}
@@ -345,83 +576,107 @@ export default function SendCrypto({
         )}
         {!successTransfer ? (
           <>
-            <div className="mb-3">
+            {token && (
+              <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
+                This is a contract token on <strong>{NETWORK_NAMES[chain] || chain}</strong>.
+                The recipient wallet must support this exact network. Sending {token.symbol} on the wrong network may result in permanent loss.
+              </div>
+            )}
+            {token && NETWORK_NAMES[chain] == "Tron" && (
+              <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
+                The gas fees for TRON network are very high. If your wallet has not enough energy, the transaction will fail and your TRX will be lost.
+              </div>
+            )}  
+            <div className="wallet-send-field mb-4">
               <label className="block mb-1 font-medium">Recipient Address</label>
               <p className="text-[12px] text-gray-600 mt-2 mb-2">Check recipient address carefully before sending. Crypto transactions are irreversible.</p>
               <div className="flex gap-2">
                 <input
-                  className="border p-2 w-full rounded"
+                  className="wallet-send-input"
                   placeholder="Recipient Address"
                   value={recipient}
                   onChange={(e) => setRecipient(e.target.value)}
                   id="recipient-input"
                   autoComplete="off"
+                  disabled={loading || waiting}
                 />
                 <button
                   type="button"
-                  className="px-3 py-2 bg-gray-200 rounded hover:bg-gray-300"
+                  className="wallet-scan-button"
                   title="Scan QR"
                   onClick={() => setShowQrScanner(true)}
+                  disabled={loading || waiting}
                 >
                   <QrCodeIcon className="w-6 h-6" />
                 </button>
               </div>
             </div>
 
-            <div className="mb-3">
+            <div className="wallet-send-field mb-4">
               <label className="block mb-1 font-medium">Amount</label>
               <div className="flex gap-2 items-center">
                 <input
-                  className="border p-2 w-full rounded"
+                  className="wallet-send-input"
                   placeholder="Amount"
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
                   inputMode="decimal"
                   min="0"
+                  disabled={loading || waiting}
                 />
                 <span className="text-xs text-gray-600 whitespace-nowrap">
                   {["ETH", "BNB", "AVAX", "BASE", "POL"].includes(chain)
-                    ? chain
+                    ? assetSymbol
                     : chain === "SOL"
-                      ? "SOL"
+                      ? assetSymbol
                       : chain === "TRX"
-                        ? "TRX"
+                        ? assetSymbol
                         : ""}
                 </span>
               </div>
               <div className="flex flex-wrap gap-2 mt-2">
                 <Button
+                  variant="outline"
                   type="button"
                   className="px-2 py-1 rounded text-xs"
                   onClick={() => setAmount((balance || 0).toString())}
+                  disabled={loading || waiting}
                 >
                   Max
                 </Button>
                 <Button
+                  variant="outline"
                   type="button"
                   className="px-2 py-1 rounded text-xs"
                   onClick={() => setAmount(((balance || 0) * 0.1).toFixed(6).replace(/\.?0+$/, ""))}
+                  disabled={loading || waiting}
                 >
                   10%
                 </Button>
                 <Button
+                  variant="outline"
                   type="button"
                   className="px-2 py-1 rounded text-xs"
                   onClick={() => setAmount(((balance || 0) * 0.25).toFixed(6).replace(/\.?0+$/, ""))}
+                  disabled={loading || waiting}
                 >
                   25%
                 </Button>
                 <Button
+                  variant="outline"
                   type="button"
                   className="px-2 py-1 rounded text-xs"
                   onClick={() => setAmount(((balance || 0) * 0.5).toFixed(6).replace(/\.?0+$/, ""))}
+                  disabled={loading || waiting}
                 >
                   50%
                 </Button>
                 <Button
+                  variant="outline"
                   type="button"
                   className="px-2 py-1 rounded text-xs"
                   onClick={() => setAmount(((balance || 0) * 0.75).toFixed(6).replace(/\.?0+$/, ""))}
+                  disabled={loading || waiting}
                 >
                   75%
                 </Button>
@@ -429,17 +684,17 @@ export default function SendCrypto({
               <div className="text-xs text-gray-500 mt-1">
                 Balance: {balance}{" "}
                 {["ETH", "BNB", "AVAX", "BASE", "POL"].includes(chain)
-                  ? chain
+                  ? assetSymbol
                   : chain === "SOL"
-                    ? "SOL"
+                    ? assetSymbol
                     : chain === "TRX"
-                      ? "TRX"
+                      ? assetSymbol
                       : ""}
               </div>
             </div>
           </>
         ) : (
-          <div className="bg-gold-cardback rounded-xl shadow p-5 mb-3 flex flex-col gap-3 border border-green-200">
+          <div className="wallet-send-success bg-gold-cardback rounded-xl shadow p-5 mb-3 flex flex-col gap-3 border border-green-200">
             <div className="flex items-center gap-2">
               <span className="font-semibold text-gray-700">Sender:</span>
               <span className="font-mono text-gray-600 dark:text-gray-100">
@@ -456,12 +711,12 @@ export default function SendCrypto({
               <span className="font-semibold text-gray-700">Amount:</span>
               <span className="font-mono text-green-700">
                 {amount}{" "}
-                {["ETH", "BNB", "AVAX", "BASE"].includes(chain)
-                  ? chain
+                {["ETH", "BNB", "AVAX", "BASE", "POL"].includes(chain)
+                  ? assetSymbol
                   : chain === "SOL"
-                    ? "SOL"
+                    ? assetSymbol
                     : chain === "TRX"
-                      ? "TRX"
+                      ? assetSymbol
                       : ""}
               </span>
             </div>
@@ -511,25 +766,26 @@ export default function SendCrypto({
         )}
         {/* QR Scanner Modal */}
         {showQrScanner && (
-          <div className="fixed inset-0 z-1000 flex items-center justify-center p-4">
           <WalletQRScanner
             onAddressDetected={setRecipient}
             onClose={() => setShowQrScanner(false)}
             onSuccess={() => setShowQrScanner(false)}
           />
-          </div>
         )}
         <div className="h-8" />
-        <div className="flex justify-between">
+        <div className="wallet-send-footer grid grid-cols-2 gap-3 mt-5">
           <Button
             className="px-4 py-2 rounded"
             onClick={onClose}
+            disabled={loading || waiting}
           >
             Cancel
           </Button>
             <Button
               disabled={
               loading ||
+              waiting ||
+              successTransfer ||
               !fromAddress ||
               !recipient ||
               !amount
@@ -538,7 +794,7 @@ export default function SendCrypto({
               style={{ zIndex: showQrScanner ? 10 : undefined, position: showQrScanner ? "relative" : undefined }}
               onClick={() => setShowPasswordPrompt(true)}
             >
-              <Send className="ml-2 mr-2 h-4 w-4" /> {loading ? "Sending..." : "Send"}
+              <Send className="ml-2 mr-2 h-4 w-4" /> {loading || waiting ? "Sending..." : "Send"}
             </Button>
         </div>
       </div>
@@ -546,7 +802,7 @@ export default function SendCrypto({
       {showPasswordPrompt && (
         <div className="fixed inset-0 bg-black/60 z-60 flex items-center justify-center">
           <form
-            className="bg-gold-card p-6 rounded-xl w-[350px] shadow-xl flex flex-col gap-3"
+            className="wallet-password-modal bg-gold-card p-6 rounded-2xl w-[min(350px,calc(100vw-2rem))] shadow-xl flex flex-col gap-3"
             onSubmit={handlePasswordSubmit}
           >
             <h3 className="text-lg font-bold mb-2">Enter Password</h3>
@@ -557,13 +813,16 @@ export default function SendCrypto({
               value={masterPassword}
               onChange={(e) => setMasterPassword(e.target.value)}
               autoFocus
+              disabled={loading || waiting}
             />
             {passwordError && (
               <div className="text-red-500">{passwordError}</div>
             )}
             <div className="flex justify-end gap-2 mt-2">
               <Button
+                type="button"
                 className="px-3 py-1 bg-gray-300 rounded"
+                disabled={loading || waiting}
                 onClick={() => {
                   setShowPasswordPrompt(false);
                   setMasterPassword("");
@@ -575,9 +834,9 @@ export default function SendCrypto({
               <Button
                 type="submit"
                 className="px-3 py-1 bg-blue-600 text-white rounded"
-                disabled={!masterPassword}
+                disabled={!masterPassword || loading || waiting}
               >
-                Unlock & Send
+                {loading || waiting ? "Sending..." : "Unlock & Send"}
               </Button>
             </div>
           </form>

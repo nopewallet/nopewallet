@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 213 212" role="img" aria-label="Nopewallet logo">
+  <defs>
+    <linearGradient id="ringGradient" x1="18%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#d69aff"/>
+      <stop offset="42%" stop-color="#742cff"/>
+      <stop offset="72%" stop-color="#174cff"/>
+      <stop offset="100%" stop-color="#00c8ff"/>
+    </linearGradient>
+    <linearGradient id="letterGradient" x1="18%" y1="5%" x2="88%" y2="95%">
+      <stop offset="0%" stop-color="#d99aff"/>
+      <stop offset="48%" stop-color="#7130ff"/>
+      <stop offset="100%" stop-color="#087cff"/>
+    </linearGradient>
+    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- The area outside this circle is transparent. -->
+  <circle cx="106.5" cy="106" r="79.5" fill="#080812"/>
+  <circle cx="106.5" cy="106" r="79.5" fill="none"
+          stroke="url(#ringGradient)" stroke-width="7.5" filter="url(#softGlow)"/>
+
+  <!-- Rounded N mark -->
+  <path d="
+    M 69.2,143.7
+    L 69.2,77.1
+    C 69.2,68.8 73.5,64.2 80.7,64.2
+    C 86.4,64.2 90.1,67.2 95.1,74.1
+    L 122.2,111.1
+    L 122.2,77.0
+    C 122.2,68.7 126.8,64.2 134.2,64.2
+    C 141.7,64.2 145.1,68.7 145.1,77.0
+    L 145.1,135.7
+    C 145.1,146.5 140.9,153.0 131.4,153.0
+    C 124.7,153.0 120.6,149.1 115.7,142.4
+    L 92.1,110.4
+    L 92.1,143.7
+    C 92.1,152.1 87.7,156.4 80.6,156.4
+    C 73.2,156.4 69.2,152.1 69.2,143.7 Z"
+    fill="url(#letterGradient)" filter="url(#softGlow)"/>
+</svg>

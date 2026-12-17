@@ -6,7 +6,7 @@ import WalletPage from "@/app/components/wallet/WalletPage";
 import { DarkModeToggle } from '@/app/components/dark-mode-toggle';
 import { Button } from "@/components/ui/button";
 import TickerSafeLogo from './components/TickerSafeLogo';
-import { Download, GitBranch, Compass, FileTerminal, BitcoinIcon, LayersIcon, MessageSquareHeart, Code, Code2, CodeIcon } from "lucide-react";
+import { Download, GitBranch, Compass, FileTerminal, BitcoinIcon, LayersIcon, MessageSquareHeart, Code, Code2, CodeIcon, ArrowRight, ShieldCheck, Globe2, KeyRound, Sparkles, Github, Send } from "lucide-react";
 import { Ubuntu, Changa_One, Roboto, Saira } from "next/font/google";
 const ubuntu = Ubuntu({ subsets: ["latin"], weight: ["300", "400", "500", "700"] });
 const changaOne = Changa_One({ subsets: ["latin"], weight: "400" });
@@ -55,17 +55,17 @@ export default function Home() {
 
   return (
     <Suspense fallback={<div>Loading...</div>}>
-      <div className="min-h-screen font-body">
+      <div className={`min-h-screen font-body ${showIntro ? "wallet-home" : ""}`}>
         {showIntro ? (
           <>
-            <header id="header" className="w-full mx-auto flex justify-between items-center p-4 md:p-4 sticky top-0 z-20">
+            <header id="header" className="wallet-home-nav w-full mx-auto flex justify-between items-center sticky top-0 z-20">
               <div className="flex items-center">
                 <a href='/'>
                   <TickerSafeLogo
                     size={60}
                     className="hidden md:block text-lg font-bold text-primary"
                     showText={true}
-                    colorClass='text-zinc-600 dark:text-gray-100'
+                    colorClass='text-white'
                   />
                   <TickerSafeLogo
                     size={30}
@@ -73,168 +73,196 @@ export default function Home() {
                     showText={false}
                     leftPad={-5}
                     letterSpacing={-2}
-                    colorClass='text-zinc-700 dark:text-white'
+                    colorClass='text-white'
                   />
                 </a>
               </div>
-              <div className="flex items-center ml-auto">
+              <div className="wallet-home-nav-links flex items-center gap-2 ml-auto">
+                <a href="https://github.com/nopewallet/nopewallet" target="_blank" rel="noopener noreferrer">
+                  <Github size={17} /> GitHub
+                </a>
+                <a href="https://discord.gg/bDH5EHZp" target="_blank" rel="noopener noreferrer">
+                  Community
+                </a>
                 <DarkModeToggle />
               </div>
             </header>
-            <div
-              className="w-full h-screen flex flex-col justify-center items-center mt-0"
-              style={{
-                backgroundImage: "url('/header_bg_purple.png')",
-                backgroundSize: "cover",
-                backgroundPosition: "center",
-                backgroundRepeat: "no-repeat",
-              }}
-            >
-              <div className="text-white bg-opacity-70 w-full max-w-xl mx-auto px-2 text-[55px] md:text-[65px] font-extrabold text-center leading-none select-none py-4 mt-0 mb-4">
-                <h1>Nope Wallet Multi-chain</h1>
+            <div className="wallet-home-hero">
+              <div className="wallet-home-orb wallet-home-orb-one" />
+              <div className="wallet-home-orb wallet-home-orb-two" />
+              <div className="wallet-home-hero-copy">
+                <div className="wallet-home-badge">
+                  <ShieldCheck size={14} />
+                  Open source · Self-custody · Browser native
+                </div>
+                <h1>
+                  Your crypto.
+                  <span>Your control.</span>
+                  Everywhere.
+                </h1>
+                <p>
+                  A secure, open-source multi-chain wallet that runs entirely in your browser.
+                  Your keys remain encrypted on your device—never on a NopeWallet server.
+                </p>
+                <div className="wallet-home-actions">
+                  <button onClick={() => setShowIntro(false)} className="wallet-home-primary">
+                    {hasWallet ? "Unlock your wallet" : "Create your wallet"}
+                    <ArrowRight size={18} />
+                  </button>
+                  <a
+                    href="https://github.com/nopewallet/nopewallet"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="wallet-home-secondary"
+                  >
+                    <Github size={18} /> Explore the code
+                  </a>
+                </div>
+                <div className="wallet-home-proof">
+                  <span><KeyRound size={15} /> Private keys stay local</span>
+                  <span><Globe2 size={15} /> 8 supported networks</span>
+                  <span><FileTerminal size={15} /> Auditable source</span>
+                </div>
               </div>
-              <div className="text-white bg-opacity-70 w-full max-w-xl mx-auto px-2 text-[18px] sm:text-[22px] md:text-[20px] font-semibold text-center leading-tight select-none py-2 mt-0 mb-6">
-                <h1>Keep your assets safe and under your full control with Open-Source All-Browser-Based wallet without any backend server</h1>
+              <div className="wallet-home-product" aria-hidden="true">
+                <div className="wallet-home-app-preview">
+                  <div className="wallet-home-preview-top">
+                    <TickerSafeLogo showText={false} size={34} colorClass="text-white" />
+                    <span className="wallet-home-preview-pill">Account 1</span>
+                  </div>
+                  <p>Portfolio balance</p>
+                  <strong>$24,860.42</strong>
+                  <div className="wallet-home-chart">
+                    <svg viewBox="0 0 520 150" preserveAspectRatio="none">
+                      <defs>
+                        <linearGradient id="homeChartFill" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="#53dfbb" stopOpacity=".35" />
+                          <stop offset="100%" stopColor="#53dfbb" stopOpacity="0" />
+                        </linearGradient>
+                      </defs>
+                      <path d="M0 126 C55 118 66 78 118 90 S190 126 238 67 S315 78 356 43 S430 70 520 14 L520 150 L0 150Z" fill="url(#homeChartFill)" />
+                      <path d="M0 126 C55 118 66 78 118 90 S190 126 238 67 S315 78 356 43 S430 70 520 14" fill="none" stroke="#53dfbb" strokeWidth="4" />
+                    </svg>
+                  </div>
+                  <div className="wallet-home-assets">
+                    {[
+                      ["/cryptos/bitcoin-btc-logo.svg", "Bitcoin", "$14,240.80"],
+                      ["/cryptos/ethereum-eth-logo.svg", "Ethereum", "$7,184.22"],
+                      ["/cryptos/solana-sol-logo.svg", "Solana", "$3,435.40"],
+                    ].map(([icon, name, value]) => (
+                      <div key={name}>
+                        <img src={icon} alt="" />
+                        <span>{name}</span>
+                        <b>{value}</b>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
-
-              <button
-                onClick={() => setShowIntro(false)}
-                className="text-white mt-0 px-10 py-6 rounded-full text-xl md:text-3xl font-bold shadow-lg transition-transform transform hover:scale-105 cursor-pointer"
-                style={{
-                  background: "linear-gradient(90deg, #23395d 0%, #1e90ff 60%, #38ef7d 100%)", // Deep blue to green for a professional trading look
-                  border: "none",
-                  borderRadius: "32px 5px 45px 0px", // Softer curves, more professional
-                  boxShadow: "0 4px 16px rgba(34, 57, 93, 0.15)", // Subtle shadow for depth
-                }}
-              >
-                {hasWallet ? "Unlock Wallet" : "Get Started"}
-              </button>
             </div>
             {/* Features Section */}
-            <section className="w-full flex justify-center py-20 mt-20">
-              <div className="w-full max-w-5xl px-4 md:px-0">
-                <h2 className="text-4xl font-bold mb-12 text-center">Manage Your Crypto with Confidence</h2>
-                <div className="w-full max-w-6xl grid md:grid-cols-3 gap-10 md:gap-12 px-4 md:px-0">
-                  <div className="bg-gold-card rounded-2xl shadow-md p-8 flex flex-col items-center space-y-4 border border-gray-100">
-                    <FileTerminal className="text-green-500" size={48} />
-                    <h3 className="text-2xl font-bold">Open Source</h3>
-                    <p className="text-gray-500 dark:text-orange-300 font-body">
+            <section className="wallet-home-section wallet-home-features">
+              <div className="wallet-home-section-heading">
+                <span className="wallet-home-kicker">Built for ownership</span>
+                <h2>Security without the complexity</h2>
+                <p>Everything a modern wallet needs, without accounts, custody, or hidden infrastructure.</p>
+              </div>
+              <div className="wallet-home-feature-grid">
+                  <article className="wallet-home-feature-card wallet-home-feature-large">
+                    <div className="wallet-home-feature-icon"><FileTerminal size={24} /></div>
+                    <span className="wallet-home-feature-number">01</span>
+                    <h3>Open source by design</h3>
+                    <p>
                       The entire codebase is open for review. Ensure transparency
                       and security by inspecting how your assets are managed inside the wallet. You can run your own instance too.
                     </p>
-                  </div>
-                  <div className="bg-gold-card rounded-2xl shadow-md p-8 flex flex-col items-center space-y-4 border border-gray-100">
-                    <Compass className="text-green-500" size={48} />
-                    <h3 className="text-2xl font-bold">All in Browser</h3>
-                    <p className="text-gray-500 dark:text-blue-300 font-body">
+                  </article>
+                  <article className="wallet-home-feature-card">
+                    <div className="wallet-home-feature-icon"><Compass size={24} /></div>
+                    <span className="wallet-home-feature-number">02</span>
+                    <h3>All in your browser</h3>
+                    <p>
                       The wallet runs entirely in your browser and no data goes to any server.
                       Your private keys and assets remain under your full control at all times,
                       encrypted on your device with password. They never leave your browser.
                     </p>
-                  </div>
-                  <div className="bg-gold-card rounded-2xl shadow-md p-8 flex flex-col items-center space-y-4 border border-gray-100">
-                    <Code2 className="text-green-500" size={48} />
-                    <h3 className="text-2xl font-bold">Run Your Server</h3>
-                    <p className="text-gray-500 dark:text-green-300 font-body">
+                  </article>
+                  <article className="wallet-home-feature-card">
+                    <div className="wallet-home-feature-icon"><Code2 size={24} /></div>
+                    <span className="wallet-home-feature-number">03</span>
+                    <h3>Self-host or customize</h3>
+                    <p>
                       You can easily run the wallet from your own server or locally.
                       The code base is NextJS with Shadcn UI components, making it easy to deploy and customize.
                       The backend server is inside the codebase if you want to run your own.
                     </p>
-                  </div>
-                </div>
+                  </article>
               </div>
             </section>
 
             {/* Why we built Nopewallet Section */}
-            <section className="w-full flex justify-center py-20 rounded-t-3xl">
-              <div className="w-full max-w-5xl px-4 md:px-0">
-                <h2 className="text-4xl font-bold mb-12 text-center">Why we built Nopewallet</h2>
-                  <div className="bg-gold-cardside rounded-xl shadow p-8 flex flex-col items-center space-y-4 border border-gray-700">
-                    <h3 className="text-2xl font-semibold text-green-400">Lack of Easy to Integrate Wallet</h3>
-                    <p className="text-gray-500 dark:text-gray-300 text-base">
+            <section className="wallet-home-section wallet-home-story">
+              <div className="wallet-home-story-copy">
+                <span className="wallet-home-kicker">Why NopeWallet exists</span>
+                <h2>A wallet that is easy to trust—and easy to integrate.</h2>
+                <p>
                       We are working on <a href="https://paynope.com" target="_blank" rel="noopener noreferrer" className="text-blue-300">Paynope</a>, a crypto payment gateway, and found it challenging to find a simple, secure, and open-source web wallet that we could easily integrate into our platform.
                       Most existing wallets were either too complex, had backend dependencies, or lacked transparency.
                       This motivated us to create Nopewallet, a wallet that meets our needs and can be used by others as well. We 
                       have open-sourced the project to contribute to the community and promote secure, user-controlled asset management.
-                    </p>
-                  </div>
-                </div>
+                </p>
+                <a href="https://github.com/nopewallet/nopewallet" target="_blank" rel="noopener noreferrer" className="wallet-home-text-link">
+                  Review the project <ArrowRight size={16} />
+                </a>
+              </div>
+              <div className="wallet-home-story-visual">
+                <div><Sparkles size={20} /><strong>Simple integration</strong><span>One focused provider API</span></div>
+                <div><ShieldCheck size={20} /><strong>Local encryption</strong><span>Passwords never leave the browser</span></div>
+                <div><Globe2 size={20} /><strong>Multi-chain</strong><span>One interface for your networks</span></div>
+              </div>
             </section>
 
             {/* How It Works Section */}
-            <section className="w-full flex justify-center py-20 rounded-t-3xl">
-              <div className="w-full max-w-5xl px-4 md:px-0">
-                <h2 className="text-4xl font-bold mb-12 text-center">How It Works</h2>
-                <div className="grid md:grid-cols-3 gap-10 md:gap-12">
-                  <div className="bg-gold-cardside rounded-xl shadow p-8 flex flex-col items-center space-y-4 border border-gray-700">
-                    <h3 className="text-2xl font-semibold text-green-400">1. Create/Import</h3>
-                    <p className="text-gray-500 dark:text-gray-300 text-base">
+            <section className="wallet-home-section wallet-home-how">
+              <div className="wallet-home-section-heading">
+                <span className="wallet-home-kicker">Three simple steps</span>
+                <h2>From zero to self-custody</h2>
+              </div>
+              <div className="wallet-home-steps">
+                  <article>
+                    <span>01</span>
+                    <h3>Create or import</h3>
+                    <p>
                       Create a new wallet or import an existing one using your
                       mnemonic phrase. Your private keys are securely stored and
                       encrypted within your browser. You need to enter your password
                       and it is used to decrypt your keys locally whenever you want to use them.
                     </p>
-                  </div>
-                  <div className="bg-gold-cardside rounded-xl shadow p-8 flex flex-col items-center space-y-4 border border-gray-700">
-                    <h3 className="text-2xl font-semibold text-green-400 flex items-center gap-3">
-                      2. Write Down Seeds
-                      {/* 2. Add <TickerSafeLogo size={40} className="mt-1 ml-[-3px]" colorClass="text-green-600 dark:text-green-400" /> */}
-                    </h3>
-                    <p className="text-gray-500 dark:text-gray-300 text-base flex flex-col items-center gap-2">
-
+                  </article>
+                  <article>
+                    <span>02</span>
+                    <h3>Protect your phrase</h3>
+                    <p>
                       Write down your seed phrases carefully and store them in a secure place. These seeds are crucial for recovering your wallet and accessing your assets.
                       We cannot recover your wallet if you lose your seeds. Write them on a piece of paper and store it somewhere safe. Do not store them digitally to avoid hacking risks.
-
                     </p>
-                  </div>
-                  <div className="bg-gold-cardside rounded-xl shadow p-8 flex flex-col items-center space-y-4 border border-gray-700">
-                    <h3 className="text-2xl font-semibold text-green-400">3. Manage Assets</h3>
-                    <p className="text-gray-500 dark:text-gray-300 text-base">
+                  </article>
+                  <article>
+                    <span>03</span>
+                    <h3>Own your assets</h3>
+                    <p>
                       View your assets and manage them securely within the application. Initiate transactions,
                       sign messages, and interact with supported blockchains directly from your browser.
                       All operations are performed locally, ensuring your private keys remain secure.
                     </p>
-                  </div>
-                </div>
-                <div className="flex items-center w-full justify-center">
-                  <div
-                    className="w-[350px] flex flex-col md:flex-row items-center gap-3 px-6 py-4 rounded-xl shadow-md bg-zinc-200 dark:bg-zinc-800 mt-12 border border-md border-black dark:border-blue-400"
-                  >
-                    <a
-                      href="#"
-                      onClick={() => setShowIntro(false)}
-                      className="text-blue-600 dark:text-blue-300 text-lg font-semibold text-center"
-                      style={{ outline: "none" }}
-                    >
-                      Get Started With
-                      <TickerSafeLogo
-                        size={48}
-                        letterSpacing={-2}
-                        showText={false}
-                        colorClass="text-blue-400 dark:text-blue-400"
-                      />
-                    </a>
-                  </div>
-                </div>
+                  </article>
               </div>
             </section>
-            <section className="w-full flex justify-center py-20">
-              <div className="mt-12 flex justify-center w-full max-w-3xl px-4 md:px-0">
-                {/* Embed Tweet using Twitter's embed script */}
-                <blockquote className="twitter-tweet" data-theme="dark">
-                  <a href="https://twitter.com/nopewallet/status/1990666817761915029"></a>
-                </blockquote>
-                <script async src="https://platform.twitter.com/widgets.js" charSet="utf-8"></script>
-              </div>
-
-
-            </section>
-            <div className="bg-white dark:bg-zinc-900 rounded-xl shadow-md px-8 py-6 flex flex-col items-center"></div>
             {/* CTA / Micro-Payment Section */}
-            <section className="w-full flex justify-center py-20">
+            <section className="wallet-home-community w-full flex justify-center py-20">
               <div className="w-full flex flex-col md:flex-row justify-center items-center gap-8">
                 {/* Product Hunt Badge */}
-                <div className="bg-white dark:bg-zinc-900 rounded-xl shadow-md px-8 py-6 flex flex-col items-center">
+                <div className="wallet-home-community-card">
                   <a
                     href="https://www.producthunt.com/products/nopewallet?embed=true&utm_source=badge-featured&utm_medium=badge&utm_source=badge-nopewallet"
                     target="_blank"
@@ -262,7 +290,7 @@ export default function Home() {
 
 
                 {/* GitHub Star Badge */}
-                <div className="bg-white dark:bg-zinc-900 rounded-xl shadow-md px-8 py-6 flex flex-col items-center">
+                <div className="wallet-home-community-card">
                   <a
                     href="https://github.com/nopewallet/nopewallet"
                     target="_blank"
@@ -291,7 +319,7 @@ export default function Home() {
                   </span>
                 </div>
                 {/* Telegram Channel Badge */}
-                <div className="bg-white dark:bg-zinc-900 rounded-xl shadow-md px-8 py-6 flex flex-col items-center">
+                <div className="wallet-home-community-card">
                   <a
                     href="https://t.me/nope_wallet"
                     target="_blank"
@@ -316,7 +344,7 @@ export default function Home() {
 
 
             {/* Footer */}
-            <footer className="text-sm flex flex-col md:flex-row justify-center items-center">
+            <footer className="wallet-home-footer text-sm flex flex-col md:flex-row justify-center items-center">
               <div className="flex flex-col items-center justify-center w-full">
                 <div className="flex flex-row items-center justify-center gap-2 mb-2">
                   <DarkModeToggle />
@@ -358,18 +386,6 @@ export default function Home() {
                       onClick={() => window.open('https://www.producthunt.com/p/self-promotion/introducing-nope-wallet-a-privacy-first-multi-chain-wallet-you-can-read-fork-and-trust', '_blank')}
                     >
                       <MessageSquareHeart size={22} />
-                    </Button>
-                  </span>
-                  <span title="X (Twitter)">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="border-none shadow-none focus:ring-0 focus:outline-none cursor-pointer"
-                      onClick={() => window.open('https://x.com/nopewallet', '_blank')}
-                    >
-                      <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-                        <path fill="currentColor" d="M17.53 3H21.5l-7.19 8.21L23 21h-7.19l-5.66-6.49L3.98 21H0l7.78-8.89L1 3h7.31l5.09 5.84L17.53 3zm-2.02 15.3h2.01l-5.44-6.25-1.6-1.84L4.47 5.29h-2l5.44 6.25 1.6 1.84 5.99 6.92z"/>
-                      </svg>
                     </Button>
                   </span>
                   <span title="Discord">

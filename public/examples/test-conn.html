@@ -34,7 +34,18 @@
       let unlocked = false;
       while (!unlocked) {
         try {
-          const res = await window.nopewallet.request({ method: "getPublicKey", params: { network: currentNetwork } });
+          const res = await window.nopewallet.request({
+            method: "getPublicKey",
+            params: {
+              network: currentNetwork,
+              dapp: {
+                name: "NopeWallet Connection Example",
+                url: window.location.origin,
+                icon: window.location.origin + "/cryptos/walletconnect-icon.svg",
+                description: "View your selected public address to continue."
+              }
+            }
+          });
           publicKey = res;
           document.getElementById("out").innerText = "Connected!\nPublic Key:\n" + publicKey;
           document.getElementById("signBtn").disabled = false;
@@ -65,8 +76,37 @@
         return;
       }
       try {
-        const message = "Login: paynope.com\nTimestamp: " + new Date().toISOString();
-        const res = await window.nopewallet.request({ method: "signMessage", params: { message } });
+        const nonceBytes = crypto.getRandomValues(new Uint8Array(16));
+        const nonce = Array.from(nonceBytes, byte => byte.toString(16).padStart(2, "0")).join("");
+        const issuedAt = new Date().toISOString();
+        const requestId = crypto.randomUUID ? crypto.randomUUID() : nonce;
+        const message = [
+          "NopeWallet Connection Example requests authentication.",
+          "",
+          "Domain: " + window.location.host,
+          "Origin: " + window.location.origin,
+          "Address: " + publicKey,
+          "Network: " + currentNetwork,
+          "Issued At: " + issuedAt,
+          "Nonce: " + nonce,
+          "Request ID: " + requestId
+        ].join("\n");
+        const res = await window.nopewallet.request({
+          method: "signMessage",
+          params: {
+            message,
+            network: currentNetwork,
+            nonce,
+            issuedAt,
+            requestId,
+            dapp: {
+              name: "NopeWallet Connection Example",
+              url: window.location.origin,
+            icon: window.location.origin + "/cryptos/walletconnect-icon.svg",
+            description: "Authenticate your session by signing a message. No transaction will be sent."
+            }
+          }
+        });
         document.getElementById("out").innerText = "Public Key:\n" + publicKey + "\n\nSignature:\n" + JSON.stringify(res, null, 2);
       } catch (e) {
         alert("Signing failed: " + (e && e.message ? e.message : e));

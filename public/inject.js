@@ -2,6 +2,7 @@
   if (window.nopewallet) return;
   const WALLET_POPUP_ORIGIN = "https://nopewallet.com";
   const POPUP_FEATURES = "width=480,height=780";
+  const REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 
   function genId() {
     if (crypto && crypto.randomUUID) return crypto.randomUUID();
@@ -53,7 +54,7 @@ function ensurePopup() {
 
   async function request(payload, opts = {}) {
     const id = genId();
-    const timeoutMs = opts.timeout || 2 * 60 * 1000;
+    const timeoutMs = opts.timeout || REQUEST_TIMEOUT_MS;
     const p = new Promise((resolve, reject) => {
       const pop = ensurePopup();
       const timer = setTimeout(() => {

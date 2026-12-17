@@ -1,24 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server';
-const BASE_BALANCE_API_URL = process.env.BASE_BALANCE_API_URL || 'https://paynope.com/v1/balance_check/';
+const BASE_BALANCE_API_URL = process.env.BASE_BALANCE_API_URL || 'https://paynope.com/v1/balances/balance_check/';
 
 export async function POST(req: NextRequest) {
   const addrMap: Record<string, string> = await req.json();
-  const results: Record<string, any> = {};
+  const entries = Object.entries(addrMap).filter(([, address]) => Boolean(address));
+  const bulkPayload = Object.fromEntries(entries);
 
-  for (const [symbol, addr] of Object.entries(addrMap)) {
-    if (!addr || !symbol) continue;
-    try {
-      const res = await fetch(`${BASE_BALANCE_API_URL}${encodeURIComponent(addr)}/${encodeURIComponent(symbol)}`);
-      if (res.ok) {
-        results[symbol] = await res.json();
-      } else {
-        results[symbol] = { error: 'Failed to fetch balance', status: res.status };
-      }
-    } catch (error) {
-      results[symbol] = { error: 'Internal server error' };
+  try {
+    const bulkBase = BASE_BALANCE_API_URL.replace(/\/balance_check\/?$/, "/balance_check");
+    const bulkResponse = await fetch(bulkBase, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bulkPayload),
+      cache: "no-store",
+    });
+    if (!bulkResponse.ok) {
+      throw new Error(`Bulk balance request failed with ${bulkResponse.status}`);
     }
+    return NextResponse.json(await bulkResponse.json());
+  } catch (error) {
+    return NextResponse.json(
+      { error: "Balance service is temporarily unavailable." },
+      { status: 502 },
+    );
   }
-
-  console.log("Fetched balances:", results);
-  return NextResponse.json(results);
 }
