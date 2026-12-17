@@ -54,6 +54,9 @@ import {
   Fingerprint,
   ScanLine,
   Home,
+  Pencil,
+  Search,
+  AlertTriangle,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -69,7 +72,13 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { registerCredential, isWebAuthnSupported, authenticateWithBiometrics, CRED_ID_KEY, USER_HANDLE_KEY } from "@/lib/webauthnCrypto";
+import {
+  registerCredential,
+  isWebAuthnSupported,
+  authenticateWithBiometrics,
+  clearBiometricCredential,
+  hasBiometricCredential,
+} from "@/lib/webauthnCrypto";
 
 type BalancesResponse = {
   [symbol: string]: {
@@ -129,34 +138,105 @@ type ConnectedApp = {
   icon?: string;
   network: string;
   account: string;
-  address: string;
+  address?: string;
   connectedAt: string;
   lastUsedAt: string;
 };
 
 const CONNECTED_APPS_STORAGE_KEY = "nopewallet:connected-apps";
+const BALANCE_CACHE_PREFIX = "nopewallet:balance-cache:";
+
+type CachedBalances = {
+  updatedAt: string;
+  balances: BalancesResponse;
+};
+
+function safeBalanceData(
+  data: BalancesResponse[string],
+): BalancesResponse[string] {
+  return {
+    balance: data.balance,
+    usd: data.usd,
+    price: data.price,
+    trc20_tokens: data.trc20_tokens,
+    tokens: (data.tokens ?? []).map(token => ({
+      symbol: token.symbol,
+      balance: token.balance,
+      usd: token.usd,
+      contract_address: token.contract_address,
+      decimals: token.decimals,
+    })),
+    tokens_usd: data.tokens_usd,
+  };
+}
+
+function readCachedBalances(accountId?: string): BalancesResponse | null {
+  if (!accountId || typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(`${BALANCE_CACHE_PREFIX}${accountId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedBalances>;
+    if (
+      !parsed.balances ||
+      typeof parsed.balances !== "object" ||
+      typeof parsed.updatedAt !== "string"
+    ) {
+      return null;
+    }
+    return Object.fromEntries(
+      Object.entries(parsed.balances).map(([network, value]) => [
+        network,
+        safeBalanceData(value as BalancesResponse[string]),
+      ]),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedBalances(
+  accountId: string | undefined,
+  balances: BalancesResponse,
+): void {
+  if (!accountId || typeof window === "undefined") return;
+  const sanitized = Object.fromEntries(
+    Object.entries(balances).map(([network, value]) => [
+      network,
+      safeBalanceData(value),
+    ]),
+  );
+  const cache: CachedBalances = {
+    updatedAt: new Date().toISOString(),
+    balances: sanitized,
+  };
+  localStorage.setItem(`${BALANCE_CACHE_PREFIX}${accountId}`, JSON.stringify(cache));
+}
+
+function clearCachedBalances(accountId: string): void {
+  localStorage.removeItem(`${BALANCE_CACHE_PREFIX}${accountId}`);
+}
 
 function readConnectedApps(): ConnectedApp[] {
   if (typeof window === "undefined") return [];
   try {
     const parsed = JSON.parse(localStorage.getItem(CONNECTED_APPS_STORAGE_KEY) || "[]");
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is ConnectedApp =>
+    if (!Array.isArray(parsed)) return [];
+    const apps = parsed.filter((item): item is ConnectedApp =>
         Boolean(item) &&
         typeof item.origin === "string" &&
         typeof item.name === "string" &&
         typeof item.network === "string" &&
-        typeof item.account === "string" &&
-        typeof item.address === "string",
-      )
-      : [];
+        typeof item.account === "string",
+      );
+    return apps.map(({ address: _address, ...app }) => app);
   } catch {
     return [];
   }
 }
 
 function writeConnectedApps(apps: ConnectedApp[]) {
-  localStorage.setItem(CONNECTED_APPS_STORAGE_KEY, JSON.stringify(apps));
+  const persistedApps = apps.map(({ address: _address, ...app }) => app);
+  localStorage.setItem(CONNECTED_APPS_STORAGE_KEY, JSON.stringify(persistedApps));
 }
 
 function RequestIdentity({
@@ -231,6 +311,11 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   const [mnemonic, setMnemonic] = useState(initialMnemonic || "");
   const [accounts, setAccounts] = useState<string[]>([]);
   const [accountId, setAccountId] = useState<string | undefined>(undefined);
+  const [walletName, setWalletName] = useState("");
+  const [walletNameError, setWalletNameError] = useState<string | null>(null);
+  const [renamingWallet, setRenamingWallet] = useState(false);
+  const [editingWalletName, setEditingWalletName] = useState(false);
+  const [accountSearch, setAccountSearch] = useState("");
   const [listAccounts, setListAccounts] = useState(false);
   const [newAccountId, setNewAccountId] = useState<string>("");
   const [lastOpenedAccountId, setLastOpenedAccountId] = useState<string | undefined>(undefined);
@@ -247,7 +332,6 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   const [localError, setLocalError] = useState<string | null>(null);
   const [showQR, setShowQR] = useState(false);
   const [showSendModal, setShowSendModal] = useState(false);
-  const [decryptedMnemonic, setDecryptedMnemonic] = useState<string | null>(null);
   const [showIntroState, setShowIntroState] = useState<boolean>(true);
   const [showIntro, setShowIntro] = useState(true);
   const [registered, setRegistered] = useState(false);
@@ -282,8 +366,12 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     description?: string;
   } | null>(null);
   const connectionRequestIdRef = useRef<string | number | null>(null);
+  const accountIdRef = useRef<string | undefined>(undefined);
   const lockedRequestRef = useRef<MessageEvent | null>(null);
   const lockedRequestAtRef = useRef(0);
+  const unlockInProgressRef = useRef(false);
+  const walletSessionVersionRef = useRef(0);
+  const balanceRequestRef = useRef(0);
   const [connectionAccountId, setConnectionAccountId] = useState<string | undefined>(undefined);
   const connectedAccountIndexRef = useRef(0);
   const [currentAccIndex, setCurrentAccIndex] = useState(0);
@@ -294,7 +382,6 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     setSelectedBalance(assetBalance);
     setSelectedUSD(usd ?? null);
     setShowAccount(true);
-    setDecryptedMnemonic(decryptedMnemonic);
   }
 
   function openTokenAsset(network: string, token: WalletToken) {
@@ -303,7 +390,6 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     setSelectedBalance(token.balance);
     setSelectedUSD(token.usd ?? null);
     setShowAccount(true);
-    setDecryptedMnemonic(decryptedMnemonic);
   }
 
   function renderTokenAssetRow(
@@ -395,7 +481,9 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
 
   // Load accounts on mount
   useEffect(() => {
-    setConnectedApps(readConnectedApps());
+    const persistedApps = readConnectedApps();
+    setConnectedApps(persistedApps);
+    writeConnectedApps(persistedApps);
     (async () => {
       const accs = await SecureWallet.listAccounts();
       console.log("Loaded accounts:", accs);
@@ -424,6 +512,22 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    setWalletName(accountId ?? "");
+    setWalletNameError(null);
+    accountIdRef.current = accountId;
+  }, [accountId]);
+
+  useEffect(() => {
+    const refreshWhenOnline = () => {
+      if (addresses && accountIdRef.current) {
+        void fetchBalances(addresses, accountIdRef.current);
+      }
+    };
+    window.addEventListener("online", refreshWhenOnline);
+    return () => window.removeEventListener("online", refreshWhenOnline);
+  }, [addresses]);
 
   function saveConnectedApp(app: ConnectedApp) {
     setConnectedApps(current => {
@@ -517,7 +621,15 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     return a;
   }
 
-  async function fetchBalances(addrMap: Record<string, string>) {
+  async function fetchBalances(
+    addrMap: Record<string, string>,
+    targetAccountId = accountIdRef.current,
+  ) {
+    const requestId = ++balanceRequestRef.current;
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setRefreshing(false);
+      return;
+    }
     setRefreshing(true);
     try {
       const res = await fetch("/api/balance", {
@@ -525,8 +637,19 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(addrMap),
       });
-      if (!res.ok) throw new Error("Failed to fetch balances from API");
-      const results: any = await res.json();
+      const balanceText = await res.text();
+      if (!res.ok) {
+        throw new Error(`Failed to fetch balances (HTTP ${res.status}).`);
+      }
+      let results: unknown;
+      try {
+        results = JSON.parse(balanceText);
+      } catch {
+        throw new Error("The balance service returned an unavailable response.");
+      }
+      if (!results || typeof results !== "object") {
+        throw new Error("The balance service returned invalid data.");
+      }
       console.log("Fetched balances:", results);
       const formatted: any = {};
       for (const [shortChain, value] of Object.entries(results)) {
@@ -562,18 +685,28 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
           };
         }
       }
+      if (
+        requestId !== balanceRequestRef.current ||
+        targetAccountId !== accountIdRef.current
+      ) {
+        return;
+      }
       setBalances(formatted);
+      writeCachedBalances(targetAccountId, formatted);
     } catch (e) {
-      console.error("Balance fetch failed", e);
-      setError("Failed to fetch balances.");
+      if (requestId === balanceRequestRef.current) {
+        console.info("Balance refresh unavailable; keeping cached balances.");
+      }
     } finally {
-      setRefreshing(false);
+      if (requestId === balanceRequestRef.current) {
+        setRefreshing(false);
+      }
     }
   }
 
   async function handleCreate() {
     setMnemonic("");
-    const phrase = bip39.generateMnemonic();
+    const phrase = SecureWallet.generateMnemonic();
     setMnemonic(phrase);
   }
 
@@ -593,17 +726,21 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     }
     try {
       await SecureWallet.saveMnemonic(mnemonic, masterPassword, false, newAccountId);
-      await refreshAccounts();
+      const savedAccounts = await SecureWallet.listAccounts();
+      const savedAccountId =
+        newAccountId.trim().toLowerCase() || savedAccounts[savedAccounts.length - 1];
+      setAccounts(savedAccounts);
+      setAccountId(savedAccountId);
       const addrMap = await deriveAddresses(mnemonic);
-      setBalances(null);
+      setBalances(readCachedBalances(savedAccountId));
       setMode("dashboard");
       setMnemonic("");
       setShowMnemonic(false);
       setMasterPassword("");
       setError(null);
-      void fetchBalances(addrMap);
+      void fetchBalances(addrMap, savedAccountId);
     } catch (e) {
-      console.error(e);
+      console.error("Unable to save the wallet securely.");
       setError((e instanceof Error ? e.message : String(e)));
     } finally {
       setLoading(false);
@@ -629,7 +766,10 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
 
   async function handleDeleteAccount(id: string) {
     if (!window.confirm("Delete this account? This cannot be undone.")) return;
+    const deletedCurrentAccount = id === accountId;
+
     await SecureWallet.clearMnemonic(id);
+    clearCachedBalances(id);
     setConnectedApps(current => {
       const next = current.filter(app => app.account !== id);
       writeConnectedApps(next);
@@ -640,47 +780,153 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     if (remaining.length) {
       setAccountId(remaining[0]);
       setShowSettings(false);
-      setMode("dashboard");
+      if (deletedCurrentAccount) {
+        walletSessionVersionRef.current += 1;
+        setUnlocked(false);
+        setMnemonic("");
+        setBalances(null);
+        setAddresses(null);
+        setMode("unlock");
+      } else {
+        setMode("dashboard");
+      }
     } else {
       setMode("create");
     }
   }
 
+  async function handleRenameAccount() {
+    if (!accountId || renamingWallet) return;
+    const requestedName = walletName.trim();
+    if (!requestedName) {
+      setWalletNameError("Enter a wallet name.");
+      setWalletName(accountId);
+      setEditingWalletName(false);
+      return;
+    }
+    if (requestedName.toLowerCase() === accountId) {
+      setWalletName(accountId);
+      setEditingWalletName(false);
+      return;
+    }
+    setRenamingWallet(true);
+    setWalletNameError(null);
+    try {
+      const renamed = await SecureWallet.renameAccount(accountId, requestedName);
+      setAccounts(current =>
+        current.map(id => id === accountId ? renamed : id),
+      );
+      setConnectedApps(current => {
+        const updated = current.map(app =>
+          app.account === accountId ? { ...app, account: renamed } : app,
+        );
+        writeConnectedApps(updated);
+        return updated;
+      });
+      if (lastOpenedAccountId === accountId) {
+        setLastOpenedAccountId(renamed);
+        localStorage.setItem("lastOpenedAccountId", renamed);
+      }
+      const cached = readCachedBalances(accountId);
+      if (cached) {
+        localStorage.setItem(
+          `${BALANCE_CACHE_PREFIX}${renamed}`,
+          JSON.stringify({
+            updatedAt: new Date().toISOString(),
+            balances: cached,
+          }),
+        );
+        clearCachedBalances(accountId);
+      }
+      if (connectionAccountId === accountId) setConnectionAccountId(renamed);
+      setAccountId(renamed);
+      setEditingWalletName(false);
+    } catch (error) {
+      setWalletNameError(
+        error instanceof Error ? error.message : "Unable to rename wallet.",
+      );
+      setWalletName(accountId);
+      setEditingWalletName(false);
+    } finally {
+      setRenamingWallet(false);
+    }
+  }
+
+  async function handleRemoveAllWallets() {
+    const firstWarning = window.confirm(
+      "Remove every wallet and account from this browser? This permanently deletes all encrypted wallet data and settings. Make sure you have both a JSON backup and an offline seed-phrase copy first.",
+    );
+    if (!firstWarning) return;
+    const confirmation = window.prompt(
+      'Type "REMOVE" to permanently erase all Nopewallet data from this browser.',
+    );
+    if (confirmation !== "REMOVE") {
+      setMessage("Wallet removal cancelled.");
+      return;
+    }
+    try {
+      await SecureWallet.clearAllLocalData();
+      location.reload();
+    } catch (error) {
+      setMessage(
+        error instanceof Error
+          ? `Wallet removal failed: ${error.message}`
+          : "Wallet removal failed. Please try again.",
+      );
+    }
+  }
+
   function logout() {
+    walletSessionVersionRef.current += 1;
     setMasterPassword("");
+    setLocalPassword("");
     setMnemonic("");
+    setRevealedMnemonic(null);
+    setUnlocked(false);
     setBalances(null);
     setAddresses(null);
+    setShowSignPanel(false);
+    setShowConnectionPanel(false);
+    if (typeof window !== "undefined") {
+      delete window.nopewallet;
+      delete (window as any).__NOPEWALLET_CONFIRM_SIGN__;
+      delete (window as any).__NOPEWALLET_CANCEL_SIGN__;
+      delete (window as any).__NOPEWALLET_SELECT_SIGN_ACCOUNT__;
+      delete (window as any).__NOPEWALLET_CONFIRM_CONNECTION__;
+      delete (window as any).__NOPEWALLET_CANCEL_CONNECTION__;
+    }
     location.reload();
   }
 
   // Unlock uses Password
   async function handleUnlock() {
+    if (unlockInProgressRef.current) return;
+    unlockInProgressRef.current = true;
+    const sessionVersion = walletSessionVersionRef.current;
     setLoading(true);
     setError(null);
     // Always get the latest lastOpenedAccountId from localStorage
     const lastOpenedId = localStorage.getItem("lastOpenedAccountId") || lastOpenedAccountId;
-    console.log("Last opened account ID:", lastOpenedId);
-
     try {
       if (!masterPassword) {
         setError("Enter password.");
         return;
       }
       const decrypted = await SecureWallet.loadMnemonic(lastOpenedId, masterPassword);
-      setDecryptedMnemonic(decrypted);
+      if (sessionVersion !== walletSessionVersionRef.current) return;
       if (!decrypted) {
         setError("Invalid password or wallet not found.");
         return;
       }
-      setMnemonic(decrypted);
       const addrMap = await deriveAddresses(decrypted);
+      if (sessionVersion !== walletSessionVersionRef.current) return;
       setMode("dashboard");
-      setBalances(null);
+      setBalances(readCachedBalances(lastOpenedId ?? undefined));
       setShowMnemonic(false);
+      setUnlocked(true);
       setError(null);
       setMnemonic("");
-      void fetchBalances(addrMap);
+      void fetchBalances(addrMap, lastOpenedId ?? undefined);
 
       // Prepare signing functions
       if (decrypted) {
@@ -688,18 +934,39 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         const solanaPath = "m/44'/501'/0'";
         const seed = await bip39.mnemonicToSeed(decrypted);
         const derivedSeed = derivePath(solanaPath, seed.toString("hex")).key;
-        const keypair = Keypair.fromSeed(derivedSeed);
+        const accountKeypair = Keypair.fromSeed(derivedSeed);
+        const accountPublicKey = accountKeypair.publicKey.toBase58();
+        derivedSeed.fill(0);
+        accountKeypair.secretKey.fill(0);
 
         // Expose to window for dapp compatibility
         // Import nacl for signing
         const nacl = await import("tweetnacl");
         window.nopewallet = {
-          publicKey: keypair.publicKey.toBase58(),
+          publicKey: accountPublicKey,
           signMessage: async (msg: string) => {
+            if (sessionVersion !== walletSessionVersionRef.current) {
+              throw new Error("Wallet is locked");
+            }
+            const signingAccountId = accountIdRef.current;
+            if (!signingAccountId) throw new Error("Wallet is locked");
+            const signingMnemonic = await SecureWallet.loadMnemonic(
+              signingAccountId,
+              masterPassword,
+            );
+            if (!signingMnemonic) throw new Error("Wallet is locked");
+            const signingSeed = await bip39.mnemonicToSeed(signingMnemonic);
+            const signingPathSeed = derivePath(
+              solanaPath,
+              signingSeed.toString("hex"),
+            ).key;
+            const signingKeypair = Keypair.fromSeed(signingPathSeed);
+            signingPathSeed.fill(0);
+            signingSeed.fill(0);
             setSignRequest({
               network: "SOL",
-              account: lastOpenedId || "Current account",
-              address: keypair.publicKey.toBase58(),
+              account: signingAccountId,
+              address: accountPublicKey,
               message: msg,
               appName: "Current application",
               allowAccountSelection: false,
@@ -708,8 +975,14 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
             return new Promise((resolve, reject) => {
               const handleSign = async () => {
                 try {
+                  if (sessionVersion !== walletSessionVersionRef.current) {
+                    throw new Error("Wallet is locked");
+                  }
                   const encoded = new TextEncoder().encode(msg);
-                  const signature = nacl.sign.detached(encoded, keypair.secretKey);
+                  const signature = nacl.sign.detached(
+                    encoded,
+                    signingKeypair.secretKey,
+                  );
                   setShowSignPanel(false);
                   setSignRequest(null);
                   resolve(Buffer.from(signature).toString("base64"));
@@ -717,6 +990,8 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                   setShowSignPanel(false);
                   setSignRequest(null);
                   reject(e);
+                } finally {
+                  signingKeypair.secretKey.fill(0);
                 }
               };
               // Attach handlers to window for the panel to use
@@ -724,6 +999,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               (window as any).__NOPEWALLET_CANCEL_SIGN__ = () => {
                 setShowSignPanel(false);
                 setSignRequest(null);
+                signingKeypair.secretKey.fill(0);
                 reject(new Error("User rejected"));
               };
             });
@@ -740,67 +1016,83 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       localStorage.setItem("lastOpenedAccountId", lastOpenedId ?? "");
 
     } catch (e) {
-      console.error(e);
       setError("Unlock failed.");
     } finally {
+      unlockInProgressRef.current = false;
       setLoading(false);
     }
   }
 
   const handleRegister = async () => {
-    if (!isWebAuthnSupported()) return alert("Not supported");
-
-    const credential = await registerCredential(masterPassword, "Nope Wallet");
-    setRegistered(true);
-
-    if (credential) {
-      setMessage("Credential registered successfully.");
-      setTimeout(() => setMessage(null), 10000);
+    if (!isWebAuthnSupported()) {
+      setError("Biometric unlock is unavailable. Use password authentication.");
+      return;
+    }
+    if (!masterPassword.trim()) {
+      setError("Enter the wallet password before enabling biometric unlock.");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const credential = await registerCredential(masterPassword, "Nope Wallet");
+      if (credential) {
+        setRegistered(true);
+        setMessage("Secure biometric unlock enabled.");
+        setTimeout(() => setMessage(null), 10000);
+      }
+    } catch (error) {
+      setRegistered(false);
+      setError(
+        error instanceof Error
+          ? error.message
+          : "Biometric unlock is unavailable. Use password authentication.",
+      );
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleBioUnlock = async () => {
-    const masterPassword = await authenticateWithBiometrics();
-    if (masterPassword) {
-      setLoading(true);
-      setError(null);
-      try {
-        if (!masterPassword) {
-          setError("Enter password.");
-          return;
-        }
-        const decrypted = await SecureWallet.loadMnemonic(accountId, masterPassword);
-        setMasterPassword(masterPassword);
-        setDecryptedMnemonic(decrypted);
-        if (!decrypted) {
-          setError("Biometric authentication is not set up or failed.");
-          return;
-        }
-        setMnemonic(decrypted);
+    if (unlockInProgressRef.current || loading) return;
+    unlockInProgressRef.current = true;
+    const sessionVersion = walletSessionVersionRef.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const recoveredPassword = await authenticateWithBiometrics();
+      if (!recoveredPassword) {
+        setError("Secure biometric unlock is unavailable. Enter your password.");
+        return;
+      }
+      const decrypted = await SecureWallet.loadMnemonic(accountId, recoveredPassword);
+      if (sessionVersion !== walletSessionVersionRef.current) return;
+      if (decrypted) {
+        setMasterPassword(recoveredPassword);
         const addrMap = await deriveAddresses(decrypted);
+        if (sessionVersion !== walletSessionVersionRef.current) return;
+        setUnlocked(true);
         setMode("dashboard");
-        setBalances(null);
+        setBalances(readCachedBalances(accountId));
         setShowMnemonic(false);
         setRegistered(true);
         setError(null);
         setMnemonic("");
-        void fetchBalances(addrMap);
-      } catch (e) {
-        console.error(e);
-        setError("Unlock failed.");
-      } finally {
-        setLoading(false);
+        void fetchBalances(addrMap, accountId);
+      } else {
+        setError("Secure biometric unlock could not recover the wallet key.");
       }
-    } else {
-      setError("Biometric authentication failed or it is not set up.");
+    } catch {
+      setError("Secure biometric unlock failed. Enter your password.");
+    } finally {
+      unlockInProgressRef.current = false;
+      setLoading(false);
     }
   };
 
   const handleForget = () => {
-    localStorage.removeItem(CRED_ID_KEY);
-    localStorage.removeItem(USER_HANDLE_KEY);
+    clearBiometricCredential();
     setLastOpenedAccountId(accountId);
-    console.log("Last opened account ID set to:", accountId);
     setRegistered(false);
     setUnlocked(false);
     setMessage("Credential removed.");
@@ -832,7 +1124,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       };
 
       // wallet locked
-      if (!decryptedMnemonic) {
+      if (!unlocked) {
         if (lockedRequestRef.current) {
           reply({
             type: "NOPE_RESPONSE",
@@ -958,7 +1250,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
             }
 
             setAccountId(selectedAccountId);
-            setDecryptedMnemonic(selectedMnemonic);
+            setUnlocked(true);
             setLastOpenedAccountId(selectedAccountId);
             setCurrentAccIndex(accountIndex);
             connectedAccountIndexRef.current = accountIndex;
@@ -1029,7 +1321,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
             }
 
             const signingAddress = await getAddress(network, accountIndex);
-            if (!signingAddress || signingAddress !== connectedApp.address) {
+            if (!signingAddress) {
               throw new Error("The connected address no longer matches this wallet account. Connect the app again.");
             }
             setSignRequest({
@@ -1151,7 +1443,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       window.opener.postMessage({ type: "NOPE_READY" }, "*");
     }
 
-    if (decryptedMnemonic && lockedRequestRef.current) {
+    if (unlocked && lockedRequestRef.current) {
       const pendingRequest = lockedRequestRef.current;
       lockedRequestRef.current = null;
       const isFresh = Date.now() - lockedRequestAtRef.current < 5 * 60 * 1000;
@@ -1162,7 +1454,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     }
 
     return () => window.removeEventListener("message", handleMessage);
-  }, [decryptedMnemonic]);
+  }, [unlocked]);
 
 
 
@@ -1371,12 +1663,33 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               {(mnemonic || mode === "import") && (
                 <>
                   {mode === "import" && (
-                    <Input
-                      placeholder="Enter mnemonic phrase"
-                      value={mnemonic}
-                      onChange={e => setMnemonic(e.target.value)}
-                      className="border-gray-700 "
-                    />
+                        <>
+                          <Input
+                            placeholder="Enter mnemonic phrase"
+                            value={mnemonic}
+                            onChange={e => setMnemonic(e.target.value)}
+                            className="border-gray-700 "
+                          />
+                          <div className="border-t border-gray-700 pt-4 text-left">
+                            <BackupEncrypt
+                              showExport={false}
+                              onImported={async () => {
+                                const importedAccounts = await SecureWallet.listAccounts();
+                                setAccounts(importedAccounts);
+                                const selectedId = importedAccounts[0];
+                                if (!selectedId) return;
+                                setAccountId(selectedId);
+                                setLastOpenedAccountId(selectedId);
+                                localStorage.setItem("lastOpenedAccountId", selectedId);
+                                setMnemonic("");
+                                setMasterPassword("");
+                                setMode("unlock");
+                                setError(null);
+                              }}
+                            />
+                          </div>
+                          <div className="text-xs text-gray-500">or import using a recovery phrase below</div>
+                        </>
                   )}
                   {mode === "create" && (
                     <p className="bg-gold-cardback p-4 text-gray-700 text-sm dark:text-gray-200">
@@ -1396,7 +1709,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     If you forget the password we cannot help you.
                     If you lose your recovery phrase, your assets will be lost forever and we cannot help you.
                   </p>
-                  {typeof window !== "undefined" && isWebAuthnSupported() && localStorage.getItem(CRED_ID_KEY) ? (
+                  {typeof window !== "undefined" && isWebAuthnSupported() && hasBiometricCredential() ? (
                     <div className="flex items-center gap-2">
                       <Input
                         type={showMnemonic ? "text" : "password"}
@@ -1649,7 +1962,13 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                   key={value}
                   type="button"
                   className={settingsTab === value ? "active" : ""}
-                  onClick={() => setSettingsTab(value as typeof settingsTab)}
+                  onClick={() => {
+                    if (value !== "security") {
+                      setRevealedMnemonic(null);
+                      setLocalPassword("");
+                    }
+                    setSettingsTab(value as typeof settingsTab);
+                  }}
                 >
                   {label}
                 </button>
@@ -1681,6 +2000,61 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     </li>
                   )}
                 </ul>
+                {accountId && (
+                  <div className="mt-4 space-y-2">
+                    <p className="text-sm font-medium">Wallet name</p>
+                    {editingWalletName ? (
+                      <Input
+                        id="wallet-name"
+                        value={walletName}
+                        onChange={event => {
+                          setWalletName(event.target.value);
+                          setWalletNameError(null);
+                        }}
+                        placeholder="Enter wallet name"
+                        disabled={renamingWallet}
+                        className="border-gray-700 max-w-sm"
+                        autoFocus
+                        onFocus={event => event.currentTarget.select()}
+                        onBlur={() => void handleRenameAccount()}
+                        onKeyDown={event => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            event.currentTarget.blur();
+                          }
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            setWalletName(accountId);
+                            setEditingWalletName(false);
+                            setWalletNameError(null);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium">{accountId}</span>
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          className="h-7 w-7"
+                          title="Change wallet name"
+                          onClick={() => {
+                            setWalletName(accountId);
+                            setEditingWalletName(true);
+                            setWalletNameError(null);
+                          }}
+                        >
+                          <Pencil size={14} />
+                        </Button>
+                        {renamingWallet && <Loader2 size={14} className="animate-spin" />}
+                      </div>
+                    )}
+                    {walletNameError && (
+                      <p className="text-xs text-red-500">{walletNameError}</p>
+                    )}
+                  </div>
+                )}
               </div>
               <div className={settingsTab === "account" ? "" : "hidden"}>
                 <div className="mb-2 flex items-center justify-between gap-3">
@@ -1747,7 +2121,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                               <div><span className="font-semibold">Network:</span> {app.network}</div>
                               <div><span className="font-semibold">Account:</span> {app.account}</div>
                               <div className="break-all">
-                                <span className="font-semibold">Address:</span> {app.address}
+                                <span className="font-semibold">Address:</span> {app.address || "Available after unlock"}
                               </div>
                               <div className="text-gray-500 dark:text-gray-400">
                                 Last used {new Date(app.lastUsedAt).toLocaleString()}
@@ -1809,7 +2183,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               <div className={settingsTab === "security" ? "" : "hidden"}>
                 <h4 className="font-semibold mb-2 text-lg">Biometric Login</h4>
 
-                {typeof window !== "undefined" && localStorage.getItem(CRED_ID_KEY) ? (
+                {typeof window !== "undefined" && hasBiometricCredential() ? (
                   <div className="flex items-center gap-2">
                     <Button type="button" variant="destructive" onClick={handleForget}>
                       Remove Biometric
@@ -1892,10 +2266,38 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 </div>
               </div>
 
+              <div className={settingsTab === "security" ? "" : "hidden"}>
+                <div className="rounded-lg border border-red-500/50 bg-red-500/10 p-4">
+                  <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
+                    <AlertTriangle size={18} />
+                    <h4 className="font-semibold">Danger zone</h4>
+                  </div>
+                  <p className="mt-2 text-xs text-gray-600 dark:text-gray-300">
+                    This permanently removes every encrypted wallet, connected app,
+                    biometric record, backup history item, and local setting from this
+                    browser. It cannot be undone.
+                  </p>
+                  <p className="mt-2 text-xs font-medium text-amber-600 dark:text-amber-400">
+                    Download a JSON backup and write every recovery phrase offline first.
+                  </p>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    className="mt-3"
+                    onClick={handleRemoveAllWallets}
+                  >
+                    Remove all wallets and accounts
+                  </Button>
+                </div>
+              </div>
+
 
               <div className={settingsTab === "backup" ? "" : "hidden"}>
                 <h4 className="font-semibold mb-2 text-lg">Encrypted Wallet Backup & Restore</h4>
-                <BackupEncrypt />
+                <BackupEncrypt
+                  currentPassword={masterPassword}
+                  onImported={refreshAccounts}
+                />
               </div>
 
 
@@ -2094,13 +2496,32 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </div>
             </div>
             <div className="space-y-6 p-4 mt-4">
+              <div className="relative">
+                <Search
+                  size={16}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500"
+                />
+                <Input
+                  value={accountSearch}
+                  onChange={event => setAccountSearch(event.target.value)}
+                  placeholder="Search accounts"
+                  className="pl-9 border-gray-700"
+                  autoComplete="off"
+                />
+              </div>
               <ul className="space-y-2">
-                {accounts.map((acc, idx) => (
+                {accounts
+                  .filter(acc => acc.toLowerCase().includes(accountSearch.trim().toLowerCase()))
+                  .map((acc) => {
+                    const idx = accounts.indexOf(acc);
+                    return (
                   <li
                     key={acc}
                     className={`flex items-center justify-between bg-gray-100 dark:bg-gray-800 rounded px-3 py-2 cursor-pointer ${acc === accountId ? "font-bold" : ""}`}
                     onClick={async () => {
                       if (acc !== accountId) {
+                        walletSessionVersionRef.current += 1;
+                        const sessionVersion = walletSessionVersionRef.current;
                         setAccountId(acc);
                         setCurrentAccIndex(idx);
                         setLastOpenedAccountId(acc);
@@ -2110,17 +2531,24 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                         setError(null);
                         setLoading(true);
                         try {
+                          setUnlocked(false);
+                          setRevealedMnemonic(null);
+                          setAddresses(null);
+                          setBalances(null);
+                          setMnemonic("");
                           const decrypted = await SecureWallet.loadMnemonic(acc, masterPassword);
+                          if (sessionVersion !== walletSessionVersionRef.current) return;
                           if (!decrypted) {
                             setError("Invalid password or wallet not found.");
                             setAddresses(null);
                             setBalances(null);
                             setMnemonic("");
                           } else {
-                            setMnemonic(decrypted);
                             const addrMap = await deriveAddresses(decrypted);
-                            setBalances(null);
-                            void fetchBalances(addrMap);
+                            if (sessionVersion !== walletSessionVersionRef.current) return;
+                            setUnlocked(true);
+                            setBalances(readCachedBalances(acc));
+                            void fetchBalances(addrMap, acc);
                           }
                         } catch (e) {
                           setError("Failed to load account.");
@@ -2151,7 +2579,16 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                       )}
                     </div>
                   </li>
-                ))}
+                    );
+                  })}
+                {accounts.length > 0 &&
+                  !accounts.some(acc =>
+                    acc.toLowerCase().includes(accountSearch.trim().toLowerCase()),
+                  ) && (
+                    <li className="py-8 text-center text-sm text-gray-500">
+                      No accounts match "{accountSearch.trim()}".
+                    </li>
+                  )}
               </ul>
               <div className="flex flex-col justify-center items-center gap-2 mt-4">
                 <Button
@@ -2270,7 +2707,10 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 <div className="relative w-full p-4">
                   <Button
                     variant="outline"
-                    onClick={() => setListAccounts(true)}
+                    onClick={() => {
+                      setAccountSearch("");
+                      setListAccounts(true);
+                    }}
                     className="w-full h-full min-h-[30px] text-sm md:text-lg font-semibold border border-black dark:border-gray-600 rounded pr-8 flex justify-between items-center"
                   >
                     {accountId
@@ -2303,7 +2743,6 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                             setShowAccount(false);
                             setSelectedBalance(data.balance ?? null);
                             setSelectedUSD(data.usd ?? null);
-                            setDecryptedMnemonic(decryptedMnemonic);
                             setShowSendModal(true);
                           }}
                         >
@@ -2443,25 +2882,59 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 />
               </Button>
             </div>
-            {!balances && refreshing && (
-              <div className="wallet-balance-loading" aria-label="Loading balances">
-                {[0, 1, 2, 3, 4].map(item => (
-                  <div key={item} className="wallet-asset-row wallet-asset-skeleton">
-                    <div className="wallet-skeleton-icon" />
-                    <div className="wallet-skeleton-lines">
-                      <span />
-                      <span />
+            {!balances && (
+              <div className="wallet-balance-loading" aria-label="Wallet addresses">
+                {Object.entries(addresses as Record<string, string>).map(([symbol, address]) => (
+                  <div
+                    key={symbol}
+                    className="wallet-asset-row bg-gold-cardback p-3 border border-gray-700"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center min-w-0">
+                        <img
+                          src={NETWORK_ICONS[symbol]}
+                          alt={symbol}
+                          className="w-7 h-7 mr-3 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <span className="font-semibold">{symbol}</span>
+                          <p className="mt-1 flex items-center text-xs text-gray-500">
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="mr-1 h-4 w-4 p-0"
+                              title={`Copy ${symbol} address`}
+                              onClick={() => navigator.clipboard.writeText(address)}
+                            >
+                              <Copy size={14} />
+                            </Button>
+                            <span className="truncate font-mono">
+                              {address.slice(0, 8)}...{address.slice(-8)}
+                            </span>
+                          </p>
+                        </div>
+                      </div>
+                      {refreshing && (
+                        <span
+                          className="flex items-center text-gray-500"
+                          aria-label="Balance pending"
+                        >
+                          <Loader2 size={16} className="animate-spin" />
+                        </span>
+                      )}
                     </div>
-                    <div className="wallet-skeleton-value" />
                   </div>
                 ))}
               </div>
             )}
             {!balances && !refreshing && (
               <div className="wallet-balance-empty">
-                Balance data is temporarily unavailable.
-                <Button variant="outline" size="sm" onClick={() => fetchBalances(addresses)}>
-                  Retry
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => fetchBalances(addresses)}
+                >
+                  Refresh balances
                 </Button>
               </div>
             )}

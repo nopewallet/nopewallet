@@ -13,6 +13,8 @@ import {
   getAccount,
   getAssociatedTokenAddressSync,
   getMint,
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { SecureWallet } from "./secureWallet";
 import { TronWeb } from "tronweb";
@@ -42,6 +44,43 @@ import {
 import { Button } from "@/components/ui/button";
 
 const bip32 = bip32Factory.default(ecc);
+
+async function readApiResponse(
+  response: Response,
+  fallback: string,
+): Promise<Record<string, unknown>> {
+  const contentType = response.headers.get("content-type") || "";
+  const text = await response.text();
+  if (contentType.includes("application/json")) {
+    try {
+      return JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      throw new Error(`${fallback}: the server returned invalid JSON`);
+    }
+  }
+  if (text.trim().startsWith("<")) {
+    throw new Error(
+      `${fallback}: the network service returned an unavailable response (HTTP ${response.status})`,
+    );
+  }
+  throw new Error(
+    `${fallback}: ${text.trim().slice(0, 180) || `HTTP ${response.status}`}`,
+  );
+}
+
+function sendErrorMessage(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message : String(error || "");
+  if (/unexpected token|not valid json/i.test(message)) {
+    return `${fallback}. The network service returned an invalid response; try again.`;
+  }
+  if (/403|access denied|forbidden/i.test(message)) {
+    return `${fallback}. The network provider refused the request; try again.`;
+  }
+  if (/failed to fetch|networkerror|ECONN|ETIMEDOUT|timeout/i.test(message)) {
+    return `${fallback}. The network service is temporarily unavailable; try again.`;
+  }
+  return message || fallback;
+}
 
 export type WalletToken = {
   symbol: string;
@@ -86,6 +125,7 @@ export default function SendCrypto({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [txid, setTxid] = useState<string | null>(null);
+  const [sendNotice, setSendNotice] = useState<string | null>(null);
   const [mnemonic, setMnemonic] = useState(""); // Assume we get this securely
   const [showPasswordPrompt, setShowPasswordPrompt] = useState(false);
   const [masterPassword, setMasterPassword] = useState("");
@@ -96,6 +136,12 @@ export default function SendCrypto({
   const sendInProgressRef = useRef(false);
   const unlockInProgressRef = useRef(false);
   const assetSymbol = token?.symbol || chain;
+  const closeSend = () => {
+    setMnemonic("");
+    setMasterPassword("");
+    setPasswordError(null);
+    onClose?.();
+  };
   // ----------------------------------------
   // PRIVATE KEY DERIVATION (ALL CHAINS)
   // ----------------------------------------
@@ -261,10 +307,15 @@ export default function SendCrypto({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chain, signedTransaction }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "EVM transaction failed");
+    const data = await readApiResponse(res, "EVM transaction failed");
+    if (!res.ok) throw new Error(
+      typeof data.error === "string" ? data.error : "EVM transaction failed",
+    );
 
-    return data.hash as string;
+    if (typeof data.hash !== "string") {
+      throw new Error("EVM transaction failed: the server did not return a transaction hash");
+    }
+    return data.hash;
   }
 
   // ----------------------------------------
@@ -276,7 +327,7 @@ export default function SendCrypto({
     }
     const connection = new Connection(
       process.env.NEXT_PUBLIC_SOLANA_RPC_URL ||
-        "https://api.mainnet-beta.solana.com",
+        "https://solana-rpc.publicnode.com",
       "confirmed",
     );
     let recipientPubkey: PublicKey;
@@ -298,14 +349,68 @@ export default function SendCrypto({
       } catch {
         throw new Error("Invalid Solana token mint address");
       }
-      const mintInfo = await getMint(connection, mint);
+      const mintAccount = await connection.getAccountInfo(mint, "confirmed");
+      if (!mintAccount) throw new Error("Solana token mint was not found");
+      const tokenProgramId = mintAccount.owner.equals(TOKEN_2022_PROGRAM_ID)
+        ? TOKEN_2022_PROGRAM_ID
+        : mintAccount.owner.equals(TOKEN_PROGRAM_ID)
+          ? TOKEN_PROGRAM_ID
+          : null;
+      if (!tokenProgramId) {
+        throw new Error("Unsupported Solana token program");
+      }
+      const mintInfo = await getMint(
+        connection,
+        mint,
+        "confirmed",
+        tokenProgramId,
+      );
       if (mintInfo.decimals !== token.decimals) {
         throw new Error("Token metadata does not match the mint");
       }
-      const source = getAssociatedTokenAddressSync(mint, keypair.publicKey);
-      const destination = getAssociatedTokenAddressSync(mint, recipientPubkey);
-      const sourceAccount = await getAccount(connection, source);
+      const source = getAssociatedTokenAddressSync(
+        mint,
+        keypair.publicKey,
+        false,
+        tokenProgramId,
+      );
+      const destination = getAssociatedTokenAddressSync(
+        mint,
+        recipientPubkey,
+        false,
+        tokenProgramId,
+      );
+      const sourceAccount = await getAccount(
+        connection,
+        source,
+        "confirmed",
+        tokenProgramId,
+      );
       const destinationAccount = await connection.getAccountInfo(destination);
+      const senderBalance = await connection.getBalance(keypair.publicKey, "confirmed");
+      const estimatedFee = (
+        await connection.getFeeForMessage(
+          new Transaction({
+            feePayer: keypair.publicKey,
+            recentBlockhash: latest.blockhash,
+          })
+            .add(createTransferCheckedInstruction(
+              source,
+              mint,
+              destination,
+              keypair.publicKey,
+              1,
+              token.decimals,
+              [],
+              tokenProgramId,
+            ))
+            .compileMessage(),
+          "confirmed",
+        )
+      ).value ?? 5_000;
+      const destinationRent = destinationAccount
+        ? 0
+        : await connection.getMinimumBalanceForRentExemption(165);
       if (!destinationAccount) {
         transaction.add(
           createAssociatedTokenAccountInstruction(
@@ -313,7 +418,13 @@ export default function SendCrypto({
             destination,
             recipientPubkey,
             mint,
+            tokenProgramId,
           ),
+        );
+      }
+      if (senderBalance < estimatedFee + destinationRent) {
+        throw new Error(
+          `Insufficient SOL for token transfer fees and recipient account creation. At least ${((estimatedFee + destinationRent) / 1e9).toFixed(6)} SOL is required.`,
         );
       }
 
@@ -345,6 +456,8 @@ export default function SendCrypto({
           keypair.publicKey,
           tokenUnits,
           token.decimals,
+          [],
+          tokenProgramId,
         ),
       );
     } else {
@@ -370,9 +483,14 @@ export default function SendCrypto({
           "confirmed",
         )).value ?? 5000;
       const senderBalance = await connection.getBalance(keypair.publicKey);
-      if (wantsMax) lamports = senderBalance - fee;
-      if (lamports <= 0 || senderBalance < lamports + fee) {
-        throw new Error("Insufficient SOL for the transfer and network fee");
+      const senderRent = senderBalance > 0
+        ? await connection.getMinimumBalanceForRentExemption(0)
+        : 0;
+      if (wantsMax) lamports = senderBalance - fee - senderRent;
+      if (lamports <= 0 || senderBalance < lamports + fee + senderRent) {
+        throw new Error(
+          `Insufficient SOL for the transfer, network fee, and rent reserve. Keep at least ${((fee + senderRent) / 1e9).toFixed(6)} SOL in the sender account.`,
+        );
       }
       transaction.add(
         SystemProgram.transfer({
@@ -396,11 +514,19 @@ export default function SendCrypto({
         lastValidBlockHeight: latest.lastValidBlockHeight,
       }),
     });
-    const data = await res.json();
+    const data = await readApiResponse(res, "Solana transaction failed");
     if (!res.ok) {
-      throw new Error(data.error || "Solana send failed");
+      throw new Error(
+        typeof data.error === "string" ? data.error : "Solana send failed",
+      );
     }
-    return data.txid as string;
+    if (typeof data.txid !== "string") {
+      throw new Error("Solana transaction failed: the server did not return a transaction ID");
+    }
+    if (data.status === "submitted" && typeof data.warning === "string") {
+      setSendNotice(data.warning);
+    }
+    return data.txid;
   }
 
   // ----------------------------------------
@@ -446,6 +572,7 @@ export default function SendCrypto({
     try {
       setLoading(true);
       setError(null);
+      setSendNotice(null);
 
       if (!recipient || !amount) {
         setError("Recipient and amount required.");
@@ -477,10 +604,11 @@ export default function SendCrypto({
       setTxid(resultTxid);
       onSuccess?.(resultTxid);
     } catch (err: any) {
-      console.error(err);
       setWaiting(false);
-      setError(err.message || "Send failed");
+      setError(sendErrorMessage(err, "Send failed"));
     } finally {
+      setMnemonic("");
+      setMasterPassword("");
       sendInProgressRef.current = false;
       setLoading(false);
     }
@@ -505,7 +633,7 @@ export default function SendCrypto({
       // handleSend will be called in useEffect after mnemonic is set
     } catch (err: any) {
       setLoading(false);
-      setPasswordError(err.message || "Failed to unlock wallet.");
+      setPasswordError(sendErrorMessage(err, "Failed to unlock wallet."));
     } finally {
       unlockInProgressRef.current = false;
     }
@@ -559,7 +687,7 @@ export default function SendCrypto({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeSend}
             className="wallet-icon-button"
             aria-label="Close send form"
             disabled={loading || waiting}
@@ -572,6 +700,9 @@ export default function SendCrypto({
         {txid && (
           <div className="text-green-600 mb-3">
             Success!<br />
+            {sendNotice && (
+              <span className="text-amber-600">{sendNotice}</span>
+            )}
           </div>
         )}
         {!successTransfer ? (
@@ -582,11 +713,11 @@ export default function SendCrypto({
                 The recipient wallet must support this exact network. Sending {token.symbol} on the wrong network may result in permanent loss.
               </div>
             )}
-            {token && NETWORK_NAMES[chain] == "Tron" && (
+            {token && NETWORK_NAMES[chain] === "Tron" && (
               <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
                 The gas fees for TRON network are very high. If your wallet has not enough energy, the transaction will fail and your TRX will be lost.
               </div>
-            )}  
+            )}
             <div className="wallet-send-field mb-4">
               <label className="block mb-1 font-medium">Recipient Address</label>
               <p className="text-[12px] text-gray-600 mt-2 mb-2">Check recipient address carefully before sending. Crypto transactions are irreversible.</p>
@@ -776,7 +907,7 @@ export default function SendCrypto({
         <div className="wallet-send-footer grid grid-cols-2 gap-3 mt-5">
           <Button
             className="px-4 py-2 rounded"
-            onClick={onClose}
+            onClick={closeSend}
             disabled={loading || waiting}
           >
             Cancel

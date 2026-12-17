@@ -2,7 +2,6 @@
 
 import { useState, useEffect } from "react";
 import { motion } from "framer-motion";
-import * as bip39 from "bip39";
 import { SecureWallet } from "./secureWallet";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -30,7 +29,7 @@ export default function CreateWalletPage({
   }, []);
 
   async function generateMnemonic() {
-    const phrase = bip39.generateMnemonic();
+    const phrase = SecureWallet.generateMnemonic();
     setMnemonic(phrase);
     setStep(2);
   }
@@ -56,9 +55,27 @@ export default function CreateWalletPage({
       await SecureWallet.saveMnemonic(
         mnemonic,
         password,
-        biometricEnabled,
+        false,
         accountId
       );
+      if (biometricEnabled) {
+        try {
+          const enabled = await SecureWallet.enableBiometricLogin(password);
+          if (!enabled) {
+            alert("Wallet saved. This device requires password unlock.");
+          }
+        } catch (error) {
+          alert(
+            error instanceof Error
+              ? `Wallet saved. ${error.message}`
+              : "Wallet saved. This device requires password unlock.",
+          );
+        }
+      }
+      setMnemonic("");
+      setPassword("");
+      setConfirmPassword("");
+      setShowMnemonic(false);
       setStep(3);
       if (onCreated) onCreated();
     } catch (e) {

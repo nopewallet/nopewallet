@@ -53,7 +53,14 @@ async function callRpc(
         cache: "no-store",
         signal: AbortSignal.timeout(15000),
       });
-      const payload = (await response.json()) as RpcResponse;
+      const responseText = await response.text();
+      let payload: RpcResponse;
+      try {
+        payload = JSON.parse(responseText) as RpcResponse;
+      } catch {
+        lastError = `RPC provider returned HTTP ${response.status} with a non-JSON response`;
+        continue;
+      }
       if (!response.ok || payload.error || !payload.result) {
         const rpcError =
           typeof payload.error === "string"
@@ -64,7 +71,11 @@ async function callRpc(
       }
       return payload.result;
     } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
+      lastError =
+        error instanceof Error &&
+        !/unexpected token|not valid json/i.test(error.message)
+          ? error.message
+          : "RPC provider is temporarily unavailable";
     }
   }
   throw new Error(lastError);

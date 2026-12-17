@@ -21,7 +21,7 @@ All private keys are encrypted and stored locally in the browser, ensuring full 
 
 ## Features
 
-- **Client-side key storage:** WebAuthn biometric unlock and AES-GCM encryption.
+- **Client-side key storage:** Password encryption and genuine WebAuthn PRF biometric key recovery.
 - **Multi-chain support:** Solana, Ethereum, BNB, Polygon, Bitcoin.
 - **Native and token transactions:** Send native coins and discovered ERC-20, SPL, and TRC-20 tokens.
 - **Custom token support:** Add your own ERC-20 contracts.
@@ -59,11 +59,17 @@ Nopewallet is designed as a modular, minimal, and fully client-side application:
 ## Security
 
 - **100% client-side encryption:** Keys never leave the browser.
-- **Hardware-backed WebAuthn:** Optional biometric unlock.
-- **AES-GCM vault encryption:** Strong, modern symmetric encryption.
-- **PBKDF2 password fallback:** Derives a strong key from user password.
+- **Web Crypto vault encryption:** AES-256-GCM with fresh 16-byte salts and 12-byte IVs.
+- **Strong password derivation:** PBKDF2-HMAC-SHA256 with 600,000 iterations.
+- **Genuine biometric protection:** WebAuthn is enabled only when the authenticator supplies a PRF secret used to unwrap the stored password. Unsupported platforms use password unlock.
 - **Zero telemetry:** No server collects sensitive data.
-- **Encrypted backups:** Export and restore securely without exposing private keys.
+- **Portable encrypted backups:** Wallet backups contain encrypted records and account metadata only. They can be restored in another browser and unlocked with the original wallet password; they do not depend on the original WebAuthn authenticator.
+- **Sensitive-memory minimization:** Recovery phrases are not retained as long-lived unlocked state. Mutable crypto buffers are overwritten when no longer needed, and React or key references are cleared on lock.
+
+JavaScript strings are immutable and cannot be guaranteed to be erased immediately from a
+browser process's memory. The implementation therefore minimizes the lifetime and number
+of references to sensitive values, but browsers, extensions, crash dumps, compromised
+pages, and operating-system memory are outside the wallet's secure-erasure guarantee.
 
 ---
 
