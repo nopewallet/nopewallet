@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import { ThemeProvider } from "./components/theme-provider"
 import { Geist, Geist_Mono } from "next/font/google";
-import '@rainbow-me/rainbowkit/styles.css';
 import "./globals.css";
 
 const geistSans = Geist({
