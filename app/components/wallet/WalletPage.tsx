@@ -10,7 +10,22 @@ import { TronWeb } from 'tronweb';
 import hdkey from "hdkey";
 import * as ecc from '@bitcoinerlab/secp256k1';
 import { derivePath } from "ed25519-hd-key";
-import { SecureWallet } from "./secureWallet";
+import {
+  SecureWallet,
+  type QrlWalletMaterial,
+} from "./secureWallet";
+import {
+  createQrlWallet,
+  signQrlTransaction,
+} from "@/lib/qrlWallet";
+import {
+  deriveAlgorandAccount,
+} from "@/lib/algorand";
+import {
+  NETWORKS,
+  explorerAddress,
+  networkIcon,
+} from "@/lib/networks";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -99,16 +114,9 @@ type BalancesResponse = {
 
 const TRON_USDT_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
 const TRON_USDT_DECIMALS = 6;
-const NETWORK_ICONS: Record<string, string> = {
-  BTC: "/cryptos/bitcoin-btc-logo.svg",
-  ETH: "/cryptos/ethereum-eth-logo.svg",
-  BNB: "/cryptos/bnb-bnb-logo.svg",
-  AVAX: "/cryptos/avalanche-avax-logo.svg",
-  SOL: "/cryptos/solana-sol-logo.svg",
-  TRX: "/cryptos/tron.svg",
-  BASE: "/cryptos/base-logo.svg",
-  POL: "/cryptos/polygon-matic-logo.svg",
-};
+const NETWORK_ICONS: Record<string, string> = Object.fromEntries(
+  Object.entries(NETWORKS).map(([symbol, network]) => [symbol, network.icon]),
+);
 
 function withKnownTokenMetadata(
   network: string,
@@ -305,6 +313,8 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   const [showMnemonic, setShowMnemonic] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [qrlStatus, setQrlStatus] = useState<string | null>(null);
   const [addresses, setAddresses] = useState<any>(null);
   const [balances, setBalances] = useState<BalancesResponse | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -328,6 +338,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   const [selectedUSD, setSelectedUSD] = useState<number | null>(null);
   const [localPassword, setLocalPassword] = useState("");
   const [revealedMnemonic, setRevealedMnemonic] = useState<string | null>(null);
+  const [revealedQrlMnemonic, setRevealedQrlMnemonic] = useState<string | null>(null);
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [showQR, setShowQR] = useState(false);
@@ -372,6 +383,9 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
   const unlockInProgressRef = useRef(false);
   const walletSessionVersionRef = useRef(0);
   const balanceRequestRef = useRef(0);
+  const qrlInitTimerRef = useRef<number | null>(null);
+  const addressCacheRef = useRef(new Map<string, Record<string, string>>());
+  const validatedAccountsRef = useRef(new Set<string>());
   const [connectionAccountId, setConnectionAccountId] = useState<string | undefined>(undefined);
   const connectedAccountIndexRef = useRef(0);
   const [currentAccIndex, setCurrentAccIndex] = useState(0);
@@ -580,7 +594,31 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     }
   };
 
-  async function deriveAddresses(mnemonic: string) {
+  async function ensureQrlWallet(
+    account: string,
+    password: string,
+  ): Promise<QrlWalletMaterial> {
+    if (!navigator.locks) {
+      throw new Error("This browser cannot safely coordinate QRL signing state.");
+    }
+    return navigator.locks.request(
+      `nopewallet:qrl-setup:${account}`,
+      async () => {
+        const wallet = await SecureWallet.loadWallet(account, password);
+        if (!wallet) throw new Error("Unable to unlock the wallet.");
+        if (wallet.networks?.QRL) return wallet.networks.QRL;
+        const qrl = await createQrlWallet();
+        await SecureWallet.saveQrlWallet(account, password, qrl);
+        return qrl;
+      },
+    );
+  }
+
+  async function deriveAddresses(
+    mnemonic: string,
+    qrlAddress = "",
+    cacheAccount?: string,
+  ) {
     const seed = await bip39.mnemonicToSeed(mnemonic);
     const bip32 = bip32Factory.default(ecc);
     const btcRoot = bip32.fromSeed(seed, bitcoin.networks.bitcoin);
@@ -597,6 +635,10 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     const derivedSeed = derivePath(solanaPath, seed.toString("hex")).key;
     const keypair = Keypair.fromSeed(derivedSeed);
     const solAddress = keypair.publicKey.toBase58();
+
+    const algo = deriveAlgorandAccount(seed.toString("hex"));
+    const algoAddress = algo.address;
+    algo.secretKey.fill(0);
 
     // get the BNB, AVAX, Base
     const bnbAddress = ethWallet.address;
@@ -616,14 +658,72 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     const privateKeyHex = child?.privateKey?.toString("hex");
     const tronAddress = privateKeyHex ? tronWeb.address.fromPrivateKey(privateKeyHex) : "";
 
-    const a = { BTC: btcAddress ?? "", ETH: ethAddress, SOL: solAddress, TRX: tronAddress.toString(), BNB: bnbAddress, AVAX: avaxAddress, BASE: baseAddress, POL: polAddress };
+    const a = {
+      BTC: btcAddress ?? "",
+      ETH: ethAddress,
+      SOL: solAddress,
+      TRX: tronAddress.toString(),
+      BNB: bnbAddress,
+      AVAX: avaxAddress,
+      BASE: baseAddress,
+      POL: polAddress,
+      ALGO: algoAddress,
+      QRL: qrlAddress,
+    };
+    if (cacheAccount) {
+      addressCacheRef.current.set(cacheAccount, a);
+      validatedAccountsRef.current.add(cacheAccount);
+    }
     setAddresses(a);
     return a;
+  }
+
+  function initializeQrlInBackground(
+    account: string,
+    password: string,
+    sessionVersion: number,
+  ) {
+    setQrlStatus("Preparing QRL wallet...");
+    if (qrlInitTimerRef.current !== null) {
+      window.clearTimeout(qrlInitTimerRef.current);
+    }
+    qrlInitTimerRef.current = window.setTimeout(() => {
+      qrlInitTimerRef.current = null;
+      if (
+        sessionVersion !== walletSessionVersionRef.current ||
+        account !== accountIdRef.current
+      ) {
+        return;
+      }
+      void ensureQrlWallet(account, password)
+        .then((qrl) => {
+          if (
+            sessionVersion !== walletSessionVersionRef.current ||
+            account !== accountIdRef.current
+          ) {
+            return;
+          }
+          const current = addressCacheRef.current.get(account) || addresses || {};
+          const next = { ...current, QRL: qrl.address };
+          addressCacheRef.current.set(account, next);
+          setAddresses(next);
+          setQrlStatus(null);
+          void fetchBalances(next, account);
+        })
+        .catch((error) => {
+          const message = error instanceof Error
+            ? error.message
+            : "QRL wallet initialization failed.";
+          setQrlStatus(message);
+          console.warn(`QRL initialization deferred for ${account}:`, message);
+        });
+    }, 750);
   }
 
   async function fetchBalances(
     addrMap: Record<string, string>,
     targetAccountId = accountIdRef.current,
+    retryPartial = true,
   ) {
     const requestId = ++balanceRequestRef.current;
     if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -662,6 +762,10 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
             displayBalance = data.balance;
           } else if (shortChain === "TRX") {
             displayBalance = data.balance;
+          } else if (shortChain === "ALGO") {
+            displayBalance = data.balance.toFixed(6);
+          } else if (shortChain === "QRL") {
+            displayBalance = data.balance.toFixed(9);
           } else if (shortChain === "AVAX") {
             displayBalance = (data.balance / 1e9).toFixed(9); // AVAX from nAVAX
           } else if (shortChain === "BNB") {
@@ -691,8 +795,30 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       ) {
         return;
       }
-      setBalances(formatted);
-      writeCachedBalances(targetAccountId, formatted);
+      const previousBalances =
+        readCachedBalances(targetAccountId) ??
+        (requestId === balanceRequestRef.current ? balances : null) ??
+        {};
+      const mergedBalances = {
+        ...previousBalances,
+        ...formatted,
+      };
+      setBalances(mergedBalances);
+      writeCachedBalances(targetAccountId, mergedBalances);
+      if (
+        retryPartial &&
+        res.headers.get("X-Nopewallet-Balance-Partial") === "1"
+      ) {
+        const retryRequestId = requestId;
+        window.setTimeout(() => {
+          if (
+            retryRequestId === balanceRequestRef.current &&
+            targetAccountId === accountIdRef.current
+          ) {
+            void fetchBalances(addrMap, targetAccountId, false);
+          }
+        }, 15_000);
+      }
     } catch (e) {
       if (requestId === balanceRequestRef.current) {
         console.info("Balance refresh unavailable; keeping cached balances.");
@@ -731,7 +857,12 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         newAccountId.trim().toLowerCase() || savedAccounts[savedAccounts.length - 1];
       setAccounts(savedAccounts);
       setAccountId(savedAccountId);
-      const addrMap = await deriveAddresses(mnemonic);
+      const qrl = await ensureQrlWallet(savedAccountId, masterPassword);
+      const addrMap = await deriveAddresses(
+        mnemonic,
+        qrl.address,
+        savedAccountId,
+      );
       setBalances(readCachedBalances(savedAccountId));
       setMode("dashboard");
       setMnemonic("");
@@ -770,6 +901,8 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
 
     await SecureWallet.clearMnemonic(id);
     clearCachedBalances(id);
+    addressCacheRef.current.delete(id);
+    validatedAccountsRef.current.delete(id);
     setConnectedApps(current => {
       const next = current.filter(app => app.account !== id);
       writeConnectedApps(next);
@@ -838,8 +971,17 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         );
         clearCachedBalances(accountId);
       }
+      const cachedAddresses = addressCacheRef.current.get(accountId);
+      if (cachedAddresses) {
+        addressCacheRef.current.set(renamed, cachedAddresses);
+        addressCacheRef.current.delete(accountId);
+      }
+      if (validatedAccountsRef.current.delete(accountId)) {
+        validatedAccountsRef.current.add(renamed);
+      }
       if (connectionAccountId === accountId) setConnectionAccountId(renamed);
       setAccountId(renamed);
+      accountIdRef.current = renamed;
       setEditingWalletName(false);
     } catch (error) {
       setWalletNameError(
@@ -866,6 +1008,8 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     }
     try {
       await SecureWallet.clearAllLocalData();
+      addressCacheRef.current.clear();
+      validatedAccountsRef.current.clear();
       location.reload();
     } catch (error) {
       setMessage(
@@ -882,6 +1026,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
     setLocalPassword("");
     setMnemonic("");
     setRevealedMnemonic(null);
+    setRevealedQrlMnemonic(null);
     setUnlocked(false);
     setBalances(null);
     setAddresses(null);
@@ -912,13 +1057,22 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         setError("Enter password.");
         return;
       }
-      const decrypted = await SecureWallet.loadMnemonic(lastOpenedId, masterPassword);
+      const wallet = await SecureWallet.loadWallet(lastOpenedId, masterPassword);
       if (sessionVersion !== walletSessionVersionRef.current) return;
-      if (!decrypted) {
+      if (!wallet) {
         setError("Invalid password or wallet not found.");
         return;
       }
-      const addrMap = await deriveAddresses(decrypted);
+      if (wallet.networks?.QRL) {
+        setQrlStatus(null);
+      }
+      const decrypted = wallet.mnemonic;
+      const currentAccountId = lastOpenedId || accountId || "account1";
+      const addrMap = await deriveAddresses(
+        decrypted,
+        wallet.networks?.QRL?.address || "",
+        currentAccountId,
+      );
       if (sessionVersion !== walletSessionVersionRef.current) return;
       setMode("dashboard");
       setBalances(readCachedBalances(lastOpenedId ?? undefined));
@@ -927,6 +1081,13 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
       setError(null);
       setMnemonic("");
       void fetchBalances(addrMap, lastOpenedId ?? undefined);
+      if (!wallet.networks?.QRL) {
+        initializeQrlInBackground(
+          currentAccountId,
+          masterPassword,
+          sessionVersion,
+        );
+      }
 
       // Prepare signing functions
       if (decrypted) {
@@ -1065,11 +1226,17 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         setError("Secure biometric unlock is unavailable. Enter your password.");
         return;
       }
-      const decrypted = await SecureWallet.loadMnemonic(accountId, recoveredPassword);
+      const wallet = await SecureWallet.loadWallet(accountId, recoveredPassword);
       if (sessionVersion !== walletSessionVersionRef.current) return;
-      if (decrypted) {
+      if (wallet) {
+        const decrypted = wallet.mnemonic;
         setMasterPassword(recoveredPassword);
-        const addrMap = await deriveAddresses(decrypted);
+        const currentAccountId = accountId || "account1";
+        const addrMap = await deriveAddresses(
+          decrypted,
+          wallet.networks?.QRL?.address || "",
+          currentAccountId,
+        );
         if (sessionVersion !== walletSessionVersionRef.current) return;
         setUnlocked(true);
         setMode("dashboard");
@@ -1079,6 +1246,13 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         setError(null);
         setMnemonic("");
         void fetchBalances(addrMap, accountId);
+        if (!wallet.networks?.QRL) {
+          initializeQrlInBackground(
+            currentAccountId,
+            recoveredPassword,
+            sessionVersion,
+          );
+        }
       } else {
         setError("Secure biometric unlock could not recover the wallet key.");
       }
@@ -1185,6 +1359,16 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
           const privateKeyHex = child?.privateKey?.toString("hex");
           const tronWeb = new TronWeb({ fullHost: 'https://api.trongrid.io' });
           return privateKeyHex ? tronWeb.address.fromPrivateKey(privateKeyHex) : "";
+        }
+        if (network === "ALGO") {
+          const account = deriveAlgorandAccount(seed.toString("hex"));
+          const address = account.address;
+          account.secretKey.fill(0);
+          return address;
+        }
+        if (network === "QRL") {
+          const qrl = await ensureQrlWallet(accId, masterPassword);
+          return qrl.address;
         }
         return "";
       }
@@ -1399,6 +1583,31 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 result: signature
               });
               touchConnectedApp(ev.origin, network, selectedSigningAccount, selectedSigningAddress);
+            } else if (network === "ALGO") {
+              const seed = await bip39.mnemonicToSeed(signingMnemonic);
+              const account = deriveAlgorandAccount(seed.toString("hex"));
+              try {
+                const nacl = await import("tweetnacl");
+                const signature = nacl.sign.detached(
+                  new TextEncoder().encode(messageToSign),
+                  account.secretKey,
+                );
+                reply({
+                  type: "NOPE_RESPONSE",
+                  id: ev.data.id,
+                  ok: true,
+                  result: Buffer.from(signature).toString("base64"),
+                });
+                touchConnectedApp(
+                  ev.origin,
+                  network,
+                  selectedSigningAccount,
+                  selectedSigningAddress,
+                );
+              } finally {
+                account.secretKey.fill(0);
+                seed.fill(0);
+              }
             } else if (network === "BTC") {
               // For BTC, signMessage is not standard, but you can implement if needed
               reply({
@@ -1415,6 +1624,96 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 ok: false,
                 error: "TRX signMessage not implemented"
               });
+            } else if (network === "QRL") {
+              if (params?.purpose !== "wallet-auth") {
+                throw new Error(
+                  "QRL XMSS signing is limited to wallet authentication requests.",
+                );
+              }
+              if (!navigator.locks) {
+                throw new Error("This browser cannot safely coordinate QRL signatures.");
+              }
+              if (!selectedSigningAddress) {
+                throw new Error("The connected QRL address is unavailable.");
+              }
+              const proof = await navigator.locks.request(
+                `nopewallet:qrl-auth:${selectedSigningAddress}`,
+                async () => {
+                  const wallet = await SecureWallet.loadWallet(
+                    selectedSigningAccount,
+                    masterPassword,
+                  );
+                  const qrl = wallet?.networks?.QRL;
+                  if (!qrl || qrl.address !== selectedSigningAddress) {
+                    throw new Error("The connected QRL wallet is unavailable.");
+                  }
+                  const stateResponse = await fetch(
+                    `/api/qrl?address=${encodeURIComponent(qrl.address)}`,
+                    { cache: "no-store" },
+                  );
+                  const state = await stateResponse.json() as {
+                    nextOtsIndex?: number;
+                    otsFound?: boolean;
+                    error?: string;
+                  };
+                  if (
+                    !stateResponse.ok ||
+                    !state.otsFound ||
+                    typeof state.nextOtsIndex !== "number"
+                  ) {
+                    throw new Error(
+                      state.error || "Unable to verify the QRL signing index.",
+                    );
+                  }
+                  const reserved = await SecureWallet.reserveQrlOts(
+                    selectedSigningAccount,
+                    masterPassword,
+                    state.nextOtsIndex,
+                  );
+                  const reservation =
+                    reserved.reservations[reserved.reservations.length - 1];
+                  if (!reservation) {
+                    throw new Error("Unable to reserve a QRL OTS index.");
+                  }
+                  const encoded = new TextEncoder().encode(messageToSign);
+                  let signed;
+                  try {
+                    signed = await signQrlTransaction({
+                      hexSeed: qrl.hexSeed,
+                      otsIndex: reservation.index,
+                      hashable: encoded,
+                    });
+                  } finally {
+                    encoded.fill(0);
+                  }
+                  await SecureWallet.updateQrlReservation(
+                    selectedSigningAccount,
+                    masterPassword,
+                    reservation.index,
+                    {
+                      status: "consumed",
+                    },
+                  );
+                  return {
+                    signature: signed.signatureHex,
+                    publicKey: qrl.publicKey,
+                    otsIndex: reservation.index,
+                    scheme: "XMSS",
+                  };
+                },
+              );
+              reply({
+                type: "NOPE_RESPONSE",
+                id: ev.data.id,
+                ok: true,
+                result: proof,
+              });
+              touchConnectedApp(
+                ev.origin,
+                network,
+                selectedSigningAccount,
+                selectedSigningAddress,
+              );
             } else {
               reply({
                 type: "NOPE_RESPONSE",
@@ -1863,10 +2162,12 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                   )}
                   <div>
                     <span className="font-semibold">Signing method: </span>
-                    {signRequest.network === "SOL"
+                    {signRequest.network === "SOL" || signRequest.network === "ALGO"
                       ? "Ed25519"
                       : ["ETH", "BNB", "AVAX", "BASE", "POL"].includes(signRequest.network)
                         ? "EIP-191 personal message"
+                        : signRequest.network === "QRL"
+                          ? "XMSS (consumes one OTS index)"
                         : "Not supported"}
                   </div>
                   {signRequest.nonce && (
@@ -1947,7 +2248,12 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </div>
               {/* Right aligned */}
               <div className="flex-1 flex justify-end items-center">
-                <X size={22} onClick={() => { setShowSettings(false); setRevealedMnemonic(null); }} className="text-gray-600 cursor-pointer" />
+                <X size={22} onClick={() => {
+                  setShowSettings(false);
+                  setRevealedMnemonic(null);
+                  setRevealedQrlMnemonic(null);
+                  setLocalPassword("");
+                }} className="text-gray-600 cursor-pointer" />
 
               </div>
             </div>
@@ -1965,6 +2271,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                   onClick={() => {
                     if (value !== "security") {
                       setRevealedMnemonic(null);
+                      setRevealedQrlMnemonic(null);
                       setLocalPassword("");
                     }
                     setSettingsTab(value as typeof settingsTab);
@@ -2267,6 +2574,62 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
               </div>
 
               <div className={settingsTab === "security" ? "" : "hidden"}>
+                <h4 className="font-semibold mb-2 text-lg">QRL Recovery Phrase</h4>
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4">
+                  <p className="text-xs text-amber-700 dark:text-amber-300">
+                    QRL uses independent XMSS recovery material. The standard 12-word
+                    wallet phrase does not recreate the QRL account. Store this phrase
+                    offline and never use the same QRL seed in another active wallet.
+                  </p>
+                  <Button
+                    className="mt-3"
+                    type="button"
+                    disabled={localLoading || !localPassword}
+                    onClick={async () => {
+                      setLocalLoading(true);
+                      setLocalError(null);
+                      try {
+                        const wallet = await SecureWallet.loadWallet(
+                          accountId,
+                          localPassword,
+                        );
+                        if (!wallet?.networks?.QRL) {
+                          throw new Error(
+                            wallet
+                              ? "This account does not yet have QRL recovery material."
+                              : "Invalid password.",
+                          );
+                        }
+                        setRevealedQrlMnemonic(wallet.networks.QRL.mnemonic);
+                        setLocalPassword("");
+                      } catch (error) {
+                        setLocalError(
+                          error instanceof Error
+                            ? error.message
+                            : "Unable to unlock QRL recovery material.",
+                        );
+                      } finally {
+                        setLocalLoading(false);
+                      }
+                    }}
+                  >
+                    Reveal QRL Recovery Phrase
+                  </Button>
+                  {revealedQrlMnemonic && (
+                    <div className="mt-3 rounded bg-black p-3 text-xs text-white">
+                      <p className="break-words font-mono">{revealedQrlMnemonic}</p>
+                      <Button
+                        className="mt-3 text-sm"
+                        onClick={() => setRevealedQrlMnemonic(null)}
+                      >
+                        Hide QRL Recovery Phrase
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className={settingsTab === "security" ? "" : "hidden"}>
                 <div className="rounded-lg border border-red-500/50 bg-red-500/10 p-4">
                   <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
                     <AlertTriangle size={18} />
@@ -2320,16 +2683,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     src={
                       selectedToken?.symbol.toUpperCase() === "USDT"
                         ? "/cryptos/tether-usdt-logo.svg"
-                        : {
-                          BTC: "/cryptos/bitcoin-btc-logo.svg",
-                          ETH: "/cryptos/ethereum-eth-logo.svg",
-                          BNB: "/cryptos/bnb-bnb-logo.svg",
-                          AVAX: "/cryptos/avalanche-avax-logo.svg",
-                          SOL: "/cryptos/solana-sol-logo.svg",
-                          TRX: "/cryptos/tron.svg",
-                          BASE: "/cryptos/base-logo.svg",
-                          POL: "/cryptos/polygon-matic-logo.svg",
-                        }[selectedSymbol] || "/cryptos/walletconnect-icon.svg"
+                        : networkIcon(selectedSymbol)
                     }
                     alt={selectedToken?.symbol || selectedSymbol}
                     title={selectedToken?.symbol || selectedSymbol}
@@ -2399,19 +2753,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                 asChild
               >
                 <a
-                  href={
-                    selectedSymbol === "BTC"
-                      ? `https://www.blockchain.com/btc/address/${addresses[selectedSymbol]}`
-                      : selectedSymbol === "ETH"
-                        ? `https://etherscan.io/address/${addresses[selectedSymbol]}`
-                        : selectedSymbol === "BNB"
-                          ? `https://bscscan.com/address/${addresses[selectedSymbol]}`
-                          : selectedSymbol === "TRX"
-                            ? `https://tronscan.org/#/address/${addresses[selectedSymbol]}`
-                            : selectedSymbol === "SOL"
-                              ? `https://solscan.io/account/${addresses[selectedSymbol]}`
-                              : "#"
-                  }
+                  href={explorerAddress(selectedSymbol, addresses[selectedSymbol])}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
@@ -2520,35 +2862,74 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     className={`flex items-center justify-between bg-gray-100 dark:bg-gray-800 rounded px-3 py-2 cursor-pointer ${acc === accountId ? "font-bold" : ""}`}
                     onClick={async () => {
                       if (acc !== accountId) {
+                        setSwitchingAccount(true);
                         walletSessionVersionRef.current += 1;
                         const sessionVersion = walletSessionVersionRef.current;
                         setAccountId(acc);
+                        accountIdRef.current = acc;
                         setCurrentAccIndex(idx);
                         setLastOpenedAccountId(acc);
                         localStorage.setItem("lastOpenedAccountId", acc);
                         localStorage.setItem("lastOpenedAccountIndex", idx.toString());
                         setListAccounts(false);
                         setError(null);
+                        const cachedAddresses = addressCacheRef.current.get(acc);
+                        const cachedBalances = readCachedBalances(acc);
+                        if (cachedAddresses) {
+                          setAddresses(cachedAddresses);
+                          if (cachedAddresses.QRL) {
+                            setQrlStatus(null);
+                          }
+                        } else {
+                          setAddresses(null);
+                        }
+                        setBalances(cachedBalances);
+                        if (
+                          cachedAddresses &&
+                          validatedAccountsRef.current.has(acc)
+                        ) {
+                          setUnlocked(true);
+                          setLoading(false);
+                          void fetchBalances(cachedAddresses, acc);
+                          window.setTimeout(() => setSwitchingAccount(false), 120);
+                          return;
+                        }
                         setLoading(true);
                         try {
                           setUnlocked(false);
                           setRevealedMnemonic(null);
-                          setAddresses(null);
-                          setBalances(null);
+                          setRevealedQrlMnemonic(null);
                           setMnemonic("");
-                          const decrypted = await SecureWallet.loadMnemonic(acc, masterPassword);
+                          const wallet = await SecureWallet.loadWallet(
+                            acc,
+                            masterPassword,
+                          );
                           if (sessionVersion !== walletSessionVersionRef.current) return;
-                          if (!decrypted) {
+                          if (!wallet) {
                             setError("Invalid password or wallet not found.");
                             setAddresses(null);
                             setBalances(null);
                             setMnemonic("");
                           } else {
-                            const addrMap = await deriveAddresses(decrypted);
+                            const addrMap = await deriveAddresses(
+                              wallet.mnemonic,
+                              wallet.networks?.QRL?.address || "",
+                              acc,
+                            );
                             if (sessionVersion !== walletSessionVersionRef.current) return;
                             setUnlocked(true);
                             setBalances(readCachedBalances(acc));
+                            if (wallet.networks?.QRL) {
+                              setQrlStatus(null);
+                            }
                             void fetchBalances(addrMap, acc);
+                            if (!wallet.networks?.QRL) {
+                              initializeQrlInBackground(
+                                acc,
+                                masterPassword,
+                                sessionVersion,
+                              );
+                            }
                           }
                         } catch (e) {
                           setError("Failed to load account.");
@@ -2557,6 +2938,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                           setMnemonic("");
                         } finally {
                           setLoading(false);
+                          setSwitchingAccount(false);
                         }
                       }
                     }}
@@ -2679,6 +3061,20 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
         </div>
       )}
 
+      {switchingAccount && (
+        <div
+          className="wallet-switching-indicator"
+          role="status"
+          aria-live="polite"
+          aria-label="Switching wallet"
+        >
+          <div className="wallet-switching-card">
+            <Loader2 size={22} className="animate-spin" aria-hidden="true" />
+            <span>Switching wallet...</span>
+          </div>
+        </div>
+      )}
+
       {mode === "dashboard" && addresses && !showSettings && !showAccount && !listAccounts && !showSignPanel && !showConnectionPanel && !connectionRequest && (
         <Card className="wallet-workspace wallet-dashboard bg-gold-cardside w-full p-0 border border-gray-800 backdrop-blur-md rounded-none">
           {showSendModal && (
@@ -2696,6 +3092,30 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
             />
           )}
           <CardContent className="card space-y-5 p-0">
+            {qrlStatus && (
+              <div className="mx-4 mt-4 flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                <span className="flex items-center gap-2">
+                  {qrlStatus === "Preparing QRL wallet..." && (
+                    <Loader2 size={14} className="animate-spin" />
+                  )}
+                  {qrlStatus}
+                </span>
+                {qrlStatus !== "Preparing QRL wallet..." && accountId && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => initializeQrlInBackground(
+                      accountId,
+                      masterPassword,
+                      walletSessionVersionRef.current,
+                    )}
+                  >
+                    Retry
+                  </Button>
+                )}
+              </div>
+            )}
             <div className="wallet-topbar flex justify-between items-center mb-2">
               {/* Far left aligned */}
               <div className="flex-1 flex justify-start items-center hidden md:block">
@@ -2748,18 +3168,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                         >
                           <span className="flex items-center gap-2">
                             <img
-                              src={
-                                {
-                                  BTC: "/cryptos/bitcoin-btc-logo.svg",
-                                  ETH: "/cryptos/ethereum-eth-logo.svg",
-                                  BNB: "/cryptos/bnb-bnb-logo.svg",
-                                  AVAX: "/cryptos/avalanche-avax-logo.svg",
-                                  SOL: "/cryptos/solana-sol-logo.svg",
-                                  TRX: "/cryptos/tron.svg",
-                                  BASE: "/cryptos/base-logo.svg",
-                                  POL: "/cryptos/polygon-matic-logo.svg",
-                                }[symbol] || "/cryptos/walletconnect-icon.svg"
-                              }
+                              src={networkIcon(symbol)}
                               alt={symbol}
                               className="w-4 h-4"
                             />
@@ -3090,18 +3499,7 @@ export default function WalletPage({ mnemonic: initialMnemonic }: WalletPageProp
                     <div className="flex justify-between items-center cursor-pointer">
                       <div>
                         <img
-                          src={
-                            {
-                              BTC: "/cryptos/bitcoin-btc-logo.svg",
-                              ETH: "/cryptos/ethereum-eth-logo.svg",
-                              BNB: "/cryptos/bnb-bnb-logo.svg",
-                              AVAX: "/cryptos/avalanche-avax-logo.svg",
-                              SOL: "/cryptos/solana-sol-logo.svg",
-                              TRX: "/cryptos/tron.svg",
-                              BASE: "/cryptos/base-logo.svg",
-                              POL: "/cryptos/polygon-matic-logo.svg",
-                            }[symbol] || "/cryptos/walletconnect-icon.svg"
-                          }
+                          src={networkIcon(symbol)}
                           alt={symbol}
                           title={symbol}
                           className="w-5 h-5 mr-2 inline-block align-middle"

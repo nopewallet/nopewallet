@@ -1,173 +1,170 @@
 # Nopewallet
 
-Nopewallet is a simple, secure, open-source, multi-chain cryptocurrency wallet built with **Next.js**, **Shadcn/UI**, and **Node.js**.  
-All private keys are encrypted and stored locally in the browser, ensuring full client-side custody. Nopewallet supports **Solana**, **Ethereum**, **BNB Smart Chain**, **Tron**, **Polygon**, and **Bitcoin**, and is fully extensible with custom tokens and data sources.
+Nopewallet is a self-custodial, multi-chain web wallet built with Next.js and
+TypeScript. Recovery material and signing keys stay in the browser; the server
+only relays signed transactions to network providers.
 
----
+The repository root is the current V4 release. Previous source releases are
+available from the [V1](https://github.com/nopewallet/nopewallet/tree/v1.0.0),
+[V2](https://github.com/nopewallet/nopewallet/tree/v2.0.0), and
+[V3](https://github.com/nopewallet/nopewallet/tree/v3.0.0) tags.
 
-## Table of Contents
+Live application: [nopewallet.com](https://nopewallet.com)
 
-- [Features](#features)
-- [Architecture](#architecture)
-- [Security](#security)
-- [Data & Privacy](#data--privacy)
-- [Getting Started](#getting-started)
-- [Usage](#usage)
-- [Contribution](#contribution)
-- [Roadmap](#roadmap)
-- [License](#license)
+## Supported networks
 
----
+- Bitcoin
+- Ethereum
+- BNB Smart Chain
+- Avalanche C-Chain
+- Solana
+- Tron
+- Base
+- Polygon
+- Algorand
+- Quantum Resistant Ledger (QRL)
+
+The wallet also supports discovered ERC-20, SPL, and TRC-20 assets, including
+stablecoins supplied by its balance service.
 
 ## Features
 
-- **Client-side key storage:** Password encryption and genuine WebAuthn PRF biometric key recovery.
-- **Multi-chain support:** Solana, Ethereum, BNB, Polygon, Bitcoin.
-- **Native and token transactions:** Send native coins and discovered ERC-20, SPL, and TRC-20 tokens.
-- **Custom token support:** Add your own ERC-20 contracts.
-- **Real-time market data:** Powered by Paynope.
-
----
-
-## Architecture
-
-Nopewallet is designed as a modular, minimal, and fully client-side application:
-
-- **Unlock Component:**  
-  Decrypts the encrypted vault in `localStorage`.  
-  WebAuthn or password fallback.
-
-- **Accounts Component:**  
-  Displays addresses and balances for all supported chains.  
-  Supports exporting/importing encrypted vault backups.
-
-- **Send Component:**  
-  Signs native and token transactions in the browser.  
-  The server relays signed EVM and Solana transactions without receiving mnemonics or private keys.  
-  Supports token metadata supplied by the balance service.
-
-**Tech Stack:**
-
-- Next.js for UI and routing
-- Shadcn/UI for accessible and consistent components
-- Node.js for optional backend services (token registry, custom APIs)
-- TypeScript for type safety
-- TailwindCSS for styling
-
----
+- Create, import, rename, switch, and remove multiple local accounts
+- Send, receive, copy, and scan network addresses
+- WebAuthn PRF biometric unlock with password fallback
+- Portfolio balances, offline cache, prices, and charts
+- dApp connection and signing approval flows
+- Encrypted JSON backup and restore
+- Algorand Ed25519 payments
+- QRL XMSS wallet generation and one-time-signature state management
 
 ## Security
 
-- **100% client-side encryption:** Keys never leave the browser.
-- **Web Crypto vault encryption:** AES-256-GCM with fresh 16-byte salts and 12-byte IVs.
-- **Strong password derivation:** PBKDF2-HMAC-SHA256 with 600,000 iterations.
-- **Genuine biometric protection:** WebAuthn is enabled only when the authenticator supplies a PRF secret used to unwrap the stored password. Unsupported platforms use password unlock.
-- **Zero telemetry:** No server collects sensitive data.
-- **Portable encrypted backups:** Wallet backups contain encrypted records and account metadata only. They can be restored in another browser and unlocked with the original wallet password; they do not depend on the original WebAuthn authenticator.
-- **Sensitive-memory minimization:** Recovery phrases are not retained as long-lived unlocked state. Mutable crypto buffers are overwritten when no longer needed, and React or key references are cleared on lock.
+### Vault encryption
 
-JavaScript strings are immutable and cannot be guaranteed to be erased immediately from a
-browser process's memory. The implementation therefore minimizes the lifetime and number
-of references to sensitive values, but browsers, extensions, crash dumps, compromised
-pages, and operating-system memory are outside the wallet's secure-erasure guarantee.
+New wallet records use the version 4 envelope format:
 
----
+- AES-256-GCM encryption with a fresh 256-bit data-encryption key per wallet
+- A password-derived AES-256 key wraps the data-encryption key
+- PBKDF2-HMAC-SHA256 with 600,000 iterations
+- Independent random IVs and authenticated encryption metadata
 
-## Data & Privacy
+Modern v2 and v3 records remain readable and migrate to v4 after a successful
+unlock when storage permits. Legacy CryptoJS records are not accepted.
 
-- Nopewallet does **not** transmit any sensitive information.
-- Real-time price charts and market data are powered by **Paynope**:
-  - The wallet pulls data from the Paynope endpoint only.
-  - You can replace the data source with your own API if desired.
-  - No personal or wallet data is ever sent to Paynope or any third party.
+### Client-side signing
 
----
+Mnemonic and private-key material are decrypted in the browser only. Transaction
+routes receive signed bytes, not recovery phrases or private keys.
 
-## Getting Started
+Algorand accounts use `m/44'/283'/0'/0'/0'`. QRL uses independent recovery
+material generated by the pinned `qrllib 1.3.2` WebAssembly build.
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/nopewallet/nopewallet.git
-   cd nopewallet
-   ```
+### QRL-specific warning
 
-2. **Install dependencies**
-   ```bash
-   npm install --legacy-peer-deps
-   ```
+QRL signatures are stateful XMSS one-time signatures:
 
-3. **Configure RPC endpoints (optional)**  
-   Public RPC fallbacks are included. For production, configure dedicated endpoints with
-   `ETH_RPC_URL`, `BNB_RPC_URL`, `AVAX_RPC_URL`, `BASE_RPC_URL`, `POL_RPC_URL`, and
-   `SOLANA_RPC_URL`. Use `NEXT_PUBLIC_ETH_RPC_URL` and `NEXT_PUBLIC_SOLANA_RPC_URL`
-   when the browser must use different read-only endpoints.
+- Every outgoing transaction consumes an OTS index permanently.
+- OTS indexes are reserved in the encrypted wallet before signing.
+- Browser Web Locks serialize local signing attempts.
+- A reserved index is never released after failure or an uncertain broadcast.
+- Never activate the same QRL recovery seed in multiple devices or wallets.
 
-4. **Run development server**
-   ```bash
-   npm run dev
-   ```
-   Open [http://localhost:3000](http://localhost:3000) to view in the browser.
+If a QRL broadcast times out, verify the transaction in the explorer before
+attempting another send.
 
-5. **Build for production**
-   ```bash
-   npm run build
-   npm start
-   ```
+### Backups
 
----
+Backups contain:
 
-## Usage
+- Encrypted wallet records
+- Account names and the account index
 
-- Open the wallet in a browser.
-- Unlock with WebAuthn or password.
-- Add or generate addresses for any supported chain.
-- Send/receive coins and tokens.
-- (Optional) Connect your own data source for market prices and charts.
-- Backup encrypted vault locally for safekeeping.
+Backups do not contain:
 
----
+- Wallet balances or USD values
+- Cached public addresses
+- Connected-app records
+- Last-opened wallet metadata
+- WebAuthn credentials
 
-## Contribution
+QRL recovery and OTS state are included only inside the encrypted v4 payload.
+Keep an independent offline copy of every recovery phrase. A backup remains
+useless without its encryption password.
 
-Contributions are welcome!
+JavaScript strings cannot be guaranteed to be erased immediately from browser
+memory. Nopewallet minimizes secret lifetime and clears mutable buffers and
+React references, but a fully compromised browser or operating system remains
+outside that guarantee.
 
-1. **Fork the repository**
-2. **Create a feature branch**
-   ```bash
-   git checkout -b feature/my-feature
-   ```
-3. **Commit your changes**
-   ```bash
-   git commit -m 'Add feature'
-   ```
-4. **Push to the branch**
-   ```bash
-   git push origin feature/my-feature
-   ```
-5. **Open a Pull Request**
+## Data and network requests
 
-**Please ensure:**
+Balances and transaction state require public addresses to be sent to selected
+network providers, block explorers, or the configured balance service.
+Provider services may therefore receive wallet addresses and network request
+metadata. Recovery phrases, private keys, passwords, and encrypted vault
+contents are not sent.
 
-- Code is formatted using Prettier
-- TypeScript type safety is maintained
-- No sensitive keys or credentials are committed
+Provider reads are isolated and cached; a temporary provider failure can leave
+the last successful balance on screen while other networks continue updating.
 
----
+## Configuration
 
-## Roadmap
+Copy the placeholder file before configuring local development:
 
-- [x] Multi-chain wallet (Solana, Ethereum, BNB, Tron, Polygon, Bitcoin)
-- [x] Client-side encryption & WebAuthn unlock
-- [x] ERC-20 token support
-- [x] Real-time charts and prices (Paynope integration)
-- [ ] Browser extension version
-- [ ] Additional chain integrations (e.g., Avalanche)
-- [ ] Mobile-optimized interface
-- [ ] Hardware wallet support
+```bash
+cp .env.example .env.local
+```
 
----
+Public fallbacks are included. Production deployments should configure dedicated
+providers in `.env.local` or their hosting provider's secret manager:
+
+```env
+ETH_RPC_URL=
+BNB_RPC_URL=
+AVAX_RPC_URL=
+BASE_RPC_URL=
+POL_RPC_URL=
+SOLANA_RPC_URL=
+NEXT_PUBLIC_ETH_RPC_URL=
+NEXT_PUBLIC_SOLANA_RPC_URL=
+
+ALGORAND_ALGOD_URL=
+ALGORAND_ALGOD_TOKEN=
+
+QRL_GRPC_ENDPOINTS=
+
+BASE_BALANCE_API_URL=
+BASE_PRICE_API_URL=
+BASE_PRICE_HISTORY_API_URL=
+```
+
+`QRL_GRPC_ENDPOINTS` is a comma-separated list. When omitted, official public
+mainnet nodes are used. Keep provider tokens server-side; do not expose them with
+the `NEXT_PUBLIC_` prefix.
+
+## Development
+
+Requirements: Node.js 20+ and npm.
+
+```bash
+npm install --legacy-peer-deps
+npm run dev
+```
+
+Production:
+
+```bash
+npm run build
+npm start
+```
+
+## Contributing
+
+Contributions are welcome. Keep changes focused, preserve wallet-custody and
+backup invariants, add tests for new behavior, and never commit secrets or
+private wallet material.
 
 ## License
 
-MIT License © 2025 Nopewallet Team
-
+Released under the [MIT License](./LICENSE).

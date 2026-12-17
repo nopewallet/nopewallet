@@ -1,6 +1,7 @@
 "use client";
 
 import * as bip39 from "bip39";
+import { createQrlWallet } from "@/lib/qrlWallet";
 import {
   registerCredential,
   isWebAuthnSupported,
@@ -9,7 +10,7 @@ import {
 const WALLET_KEY_PREFIX = "encryptedMnemonic";
 const INDEX_KEY = `${WALLET_KEY_PREFIX}:index`;
 const DEFAULT_ACCOUNT_ID = "account1";
-const CURRENT_ENCRYPTION_VERSION = 3;
+const CURRENT_ENCRYPTION_VERSION = 4;
 const PBKDF2_ITERATIONS = 600_000;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -51,7 +52,55 @@ type V3WalletRecord = {
   };
 };
 
-type EncryptedWalletRecord = V2WalletRecord | V3WalletRecord;
+type V4WalletRecord = {
+  version: 4;
+  cipher: "AES-GCM";
+  kdf: "PBKDF2";
+  hash: "SHA-256";
+  iterations: number;
+  salt: string;
+  wrappedDek: {
+    iv: string;
+    ciphertext: string;
+  };
+  payload: {
+    iv: string;
+    ciphertext: string;
+  };
+};
+
+type EncryptedWalletRecord = V2WalletRecord | V3WalletRecord | V4WalletRecord;
+
+export type QrlReservation = {
+  index: number;
+  createdAt: string;
+  transactionHash?: string;
+  status: "reserved" | "submitted" | "confirmed" | "consumed";
+};
+
+export type QrlWalletMaterial = {
+  hexSeed: string;
+  mnemonic: string;
+  address: string;
+  publicKey: string;
+  height: number;
+  hashFunction: "SHAKE_128" | "SHAKE_256" | "SHA2_256";
+  nextOtsIndex: number;
+  reservations: QrlReservation[];
+};
+
+export type WalletPayload = {
+  format: "nopewallet-wallet-v1";
+  mnemonic: string;
+  networks?: {
+    QRL?: QrlWalletMaterial;
+  };
+};
+
+type DecryptedWallet = {
+  payload: WalletPayload;
+  version: 2 | 3 | 4;
+};
 
 let isNative = false;
 try {
@@ -182,8 +231,8 @@ const deriveEncryptionKey = async (
   }
 };
 
-const encryptMnemonic = async (
-  mnemonic: string,
+const encryptPayload = async (
+  payload: WalletPayload,
   password: string,
 ): Promise<string> => {
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -198,16 +247,16 @@ const encryptMnemonic = async (
     false,
     ["encrypt", "decrypt"],
   );
-  const mnemonicBuffer = encodeBuffer(mnemonic);
+  const payloadBuffer = encodeBuffer(JSON.stringify(payload));
   try {
     const ciphertext = await crypto.subtle.encrypt(
       {
         name: "AES-GCM",
         iv: copyBuffer(payloadIv),
-        additionalData: encodeBuffer("Nopewallet wallet payload v3"),
+        additionalData: encodeBuffer("Nopewallet wallet payload v4"),
       },
       dek,
-      mnemonicBuffer,
+      payloadBuffer,
     );
     const wrappedDek = await crypto.subtle.encrypt(
       {
@@ -218,7 +267,7 @@ const encryptMnemonic = async (
       kek,
       copyBuffer(dekBytes),
     );
-    const record: V3WalletRecord = {
+    const record: V4WalletRecord = {
       version: CURRENT_ENCRYPTION_VERSION,
       cipher: "AES-GCM",
       kdf: "PBKDF2",
@@ -236,10 +285,18 @@ const encryptMnemonic = async (
     };
     return JSON.stringify(record);
   } finally {
-    wipeBuffer(mnemonicBuffer);
+    wipeBuffer(payloadBuffer);
     dekBytes.fill(0);
   }
 };
+
+const encryptMnemonic = (
+  mnemonic: string,
+  password: string,
+): Promise<string> => encryptPayload({
+  format: "nopewallet-wallet-v1",
+  mnemonic,
+}, password);
 
 const encryptV2Mnemonic = async (
   mnemonic: string,
@@ -295,7 +352,7 @@ const parseWalletRecord = (serialized: string): EncryptedWalletRecord | null => 
       ) {
         return null;
       }
-    } else if (record.version === 3) {
+    } else if (record.version === 3 || record.version === 4) {
       if (
         !record.wrappedDek?.iv ||
         !record.wrappedDek.ciphertext ||
@@ -315,10 +372,60 @@ const parseWalletRecord = (serialized: string): EncryptedWalletRecord | null => 
   }
 };
 
-const decryptMnemonic = async (
+const parseWalletPayload = (plaintext: string): WalletPayload | null => {
+  if (bip39.validateMnemonic(plaintext)) {
+    return {
+      format: "nopewallet-wallet-v1",
+      mnemonic: plaintext,
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(plaintext) as Partial<WalletPayload>;
+    if (
+      parsed.format !== "nopewallet-wallet-v1" ||
+      typeof parsed.mnemonic !== "string" ||
+      !bip39.validateMnemonic(parsed.mnemonic)
+    ) {
+      return null;
+    }
+    const qrl = parsed.networks?.QRL;
+    if (qrl && (
+      typeof qrl.hexSeed !== "string" ||
+      !/^[0-9a-f]{102}$/i.test(qrl.hexSeed) ||
+      typeof qrl.mnemonic !== "string" ||
+      !/^Q[0-9a-f]{78}$/i.test(qrl.address) ||
+      typeof qrl.publicKey !== "string" ||
+      !/^[0-9a-f]{134}$/i.test(qrl.publicKey) ||
+      !Number.isInteger(qrl.height) ||
+      qrl.height < 8 ||
+      qrl.height > 18 ||
+      !["SHAKE_128", "SHAKE_256", "SHA2_256"].includes(qrl.hashFunction) ||
+      !Number.isInteger(qrl.nextOtsIndex) ||
+      qrl.nextOtsIndex < 0 ||
+      !Array.isArray(qrl.reservations) ||
+      qrl.reservations.length > 64
+    )) {
+      return null;
+    }
+    if (qrl?.reservations.some((reservation) =>
+      !Number.isInteger(reservation.index) ||
+      reservation.index < 0 ||
+      !["reserved", "submitted", "confirmed", "consumed"].includes(reservation.status) ||
+      typeof reservation.createdAt !== "string"
+    )) {
+      return null;
+    }
+    return parsed as WalletPayload;
+  } catch {
+    return null;
+  }
+};
+
+const decryptWallet = async (
   encrypted: string,
   password: string,
-): Promise<{ mnemonic: string; version: 2 | 3 } | null> => {
+): Promise<DecryptedWallet | null> => {
   const record = parseWalletRecord(encrypted);
   if (!record) return null;
 
@@ -364,7 +471,11 @@ const decryptMnemonic = async (
           {
             name: "AES-GCM",
             iv: fromBase64Url(record.payload.iv),
-            additionalData: encodeBuffer("Nopewallet wallet payload v3"),
+            additionalData: encodeBuffer(
+              record.version === 4
+                ? "Nopewallet wallet payload v4"
+                : "Nopewallet wallet payload v3",
+            ),
           },
           dek,
           fromBase64Url(record.payload.ciphertext),
@@ -373,11 +484,10 @@ const decryptMnemonic = async (
         wipeBuffer(rawDek);
       }
     }
-    const mnemonic = decoder.decode(plaintext);
+    const serializedPayload = decoder.decode(plaintext);
     wipeBuffer(plaintext);
-    return bip39.validateMnemonic(mnemonic)
-      ? { mnemonic, version: record.version }
-      : null;
+    const payload = parseWalletPayload(serializedPayload);
+    return payload ? { payload, version: record.version } : null;
   } catch {
     return null;
   }
@@ -436,20 +546,20 @@ const readEncryptedAccount = async (
 const loadAccount = async (
   accountId: string,
   password: string,
-): Promise<string | null> => {
+): Promise<WalletPayload | null> => {
   const stored = await readEncryptedAccount(accountId);
   if (!stored) return null;
-  const decrypted = await decryptMnemonic(stored.encrypted, password);
+  const decrypted = await decryptWallet(stored.encrypted, password);
   if (!decrypted) return null;
-  if (decrypted.version === 2) {
+  if (decrypted.version < CURRENT_ENCRYPTION_VERSION) {
     try {
-      const migrated = await encryptMnemonic(decrypted.mnemonic, password);
+      const migrated = await encryptPayload(decrypted.payload, password);
       await storage.setItem(stored.key, migrated);
     } catch {
-      // The v2 record remains intact and unlock still succeeds if migration cannot be saved.
+      // The original record remains intact and unlock still succeeds if migration cannot be saved.
     }
   }
-  return decrypted.mnemonic;
+  return decrypted.payload;
 };
 
 export const WalletCrypto = {
@@ -459,7 +569,7 @@ export const WalletCrypto = {
   },
   async decryptMnemonic(encrypted: string, password: string): Promise<string | null> {
     if (!password.trim()) return null;
-    return (await decryptMnemonic(encrypted, password))?.mnemonic ?? null;
+    return (await decryptWallet(encrypted, password))?.payload.mnemonic ?? null;
   },
 };
 
@@ -509,12 +619,15 @@ export const SecureWallet = {
         if (!existing) {
           throw new Error("Use the same password as the existing wallets.");
         }
-        if (existing === mnemonic) {
+        if (existing.mnemonic === mnemonic) {
           throw new Error("An account with this recovery phrase already exists.");
         }
       }
 
-      const encrypted = await encryptMnemonic(mnemonic, password);
+      const encrypted = await encryptPayload({
+        format: "nopewallet-wallet-v1",
+        mnemonic,
+      }, password);
       const key = getStorageKey(newAccountId);
       await storage.setItem(key, encrypted, {
         requireAuthentication: enableBiometrics,
@@ -551,8 +664,18 @@ export const SecureWallet = {
         normalizeAccountId(accountId),
         password,
       );
-      return decrypted;
+      return decrypted?.mnemonic ?? null;
     });
+  },
+
+  async loadWallet(
+    accountId = DEFAULT_ACCOUNT_ID,
+    password?: string,
+  ): Promise<WalletPayload | null> {
+    if (!password?.trim()) return null;
+    return serializeOperation(async () =>
+      loadAccount(normalizeAccountId(accountId), password),
+    );
   },
 
   async importBackup(
@@ -599,6 +722,7 @@ export const SecureWallet = {
 
       const existingAccounts = await listAccountIds();
       const existingMnemonics = new Set<string>();
+      const existingQrlAddresses = new Set<string>();
       for (const accountId of existingAccounts) {
         const existing = await loadAccount(
           accountId,
@@ -607,27 +731,47 @@ export const SecureWallet = {
         if (!existing) {
           throw new Error("Unlock the current wallet again before importing this backup.");
         }
-        existingMnemonics.add(existing);
+        existingMnemonics.add(existing.mnemonic);
+        if (existing.networks?.QRL) {
+          existingQrlAddresses.add(existing.networks.QRL.address);
+        }
       }
 
       const encryptedRecords = new Map<string, string>();
       const importedMnemonics = new Set<string>();
+      const importedQrlAddresses = new Set<string>();
       let skipped = 0;
       for (const [accountId, encrypted] of sourceRecords) {
-        const decrypted = await decryptMnemonic(encrypted, backupPassword);
+        const encryptedRecord = parseWalletRecord(encrypted);
+        const decrypted = await decryptWallet(encrypted, backupPassword);
         if (!decrypted) {
           throw new Error(
             `Unable to decrypt wallet account "${accountId}". Check the password or backup file.`,
           );
         }
+        if (!decrypted.payload.networks?.QRL && encryptedRecord?.version === 4) {
+          throw new Error(
+            `Wallet account "${accountId}" is an incomplete v4 backup with no QRL recovery material. Import was stopped rather than generating a different QRL address.`,
+          );
+        }
         if (
-          existingMnemonics.has(decrypted.mnemonic) ||
-          importedMnemonics.has(decrypted.mnemonic)
+          existingMnemonics.has(decrypted.payload.mnemonic) ||
+          importedMnemonics.has(decrypted.payload.mnemonic) ||
+          Boolean(
+            decrypted.payload.networks?.QRL &&
+            (
+              existingQrlAddresses.has(decrypted.payload.networks.QRL.address) ||
+              importedQrlAddresses.has(decrypted.payload.networks.QRL.address)
+            ),
+          )
         ) {
           skipped += 1;
           continue;
         }
-        importedMnemonics.add(decrypted.mnemonic);
+        importedMnemonics.add(decrypted.payload.mnemonic);
+        if (decrypted.payload.networks?.QRL) {
+          importedQrlAddresses.add(decrypted.payload.networks.QRL.address);
+        }
         let destinationAccountId = accountId;
         let suffix = 2;
         while (
@@ -640,7 +784,7 @@ export const SecureWallet = {
         }
         encryptedRecords.set(
           destinationAccountId,
-          await encryptMnemonic(decrypted.mnemonic, destinationPassword),
+          await encryptPayload(decrypted.payload, destinationPassword),
         );
       }
 
@@ -668,7 +812,7 @@ export const SecureWallet = {
 
   async exportBackup(
     password?: string,
-    exportVersion: 2 | 3 = CURRENT_ENCRYPTION_VERSION,
+    exportVersion: 2 | 4 = CURRENT_ENCRYPTION_VERSION,
   ): Promise<string> {
     if (exportVersion === 2 && !password?.trim()) {
       throw new Error("Enter the wallet password to export a v2-compatible backup.");
@@ -680,6 +824,7 @@ export const SecureWallet = {
       }
       const records: Record<string, string> = {};
       for (const accountId of accountIds) {
+        const accountKey = getStorageKey(accountId);
         const encrypted = await storage.getItem(getStorageKey(accountId));
         const parsed = encrypted ? parseWalletRecord(encrypted) : null;
         if (!encrypted || !parsed) {
@@ -687,37 +832,160 @@ export const SecureWallet = {
             `Wallet account "${accountId}" is not a valid current-format encrypted record.`,
           );
         }
-        if (exportVersion === 3) {
-          if (parsed.version !== 3) {
-            const decrypted = await decryptMnemonic(encrypted, password || "");
-            if (!decrypted) {
-              throw new Error("Unlock the wallet before exporting a v3 backup.");
-            }
-            records[getStorageKey(accountId)] = await encryptMnemonic(
-              decrypted.mnemonic,
-              password || "",
-            );
+        if (exportVersion === 4) {
+          if (!password?.trim()) {
+            throw new Error("Unlock the wallet before exporting a v4 backup.");
+          }
+          const decrypted = await decryptWallet(encrypted, password);
+          if (!decrypted) {
+            throw new Error("Unlock the wallet before exporting a v4 backup.");
+          }
+          let payload = decrypted.payload;
+          if (!payload.networks?.QRL) {
+            const qrl = await createQrlWallet();
+            payload = {
+              ...payload,
+              networks: {
+                ...payload.networks,
+                QRL: qrl,
+              },
+            };
+            const persisted = await encryptPayload(payload, password);
+            await storage.setItem(accountKey, persisted);
+            records[accountKey] = persisted;
           } else {
-            records[getStorageKey(accountId)] = encrypted;
+            records[accountKey] = parsed.version === 4
+              ? encrypted
+              : await encryptPayload(payload, password);
           }
         } else {
-          const decrypted = await decryptMnemonic(encrypted, password!);
+          const decrypted = await decryptWallet(encrypted, password!);
           if (!decrypted) {
             throw new Error(`Unable to decrypt wallet account "${accountId}".`);
           }
-          records[getStorageKey(accountId)] = parsed.version === 2
+          if (decrypted.payload.networks?.QRL) {
+            throw new Error(
+              `Wallet account "${accountId}" contains QRL recovery material. A v4 backup is required so it is not lost.`,
+            );
+          }
+          records[accountKey] = parsed.version === 2
             ? encrypted
-            : await encryptV2Mnemonic(decrypted.mnemonic, password!);
+            : await encryptV2Mnemonic(decrypted.payload.mnemonic, password!);
         }
       }
-      const orderedAccounts = Object.keys(records)
-        .map((key) => key.slice(`${WALLET_KEY_PREFIX}:`.length));
-      records[INDEX_KEY] = JSON.stringify(orderedAccounts);
-      if (accountIds[0]) {
-        records.lastOpenedAccountId = accountIds[0];
-        records.lastOpenedAccountIndex = "0";
-      }
+      records[INDEX_KEY] = JSON.stringify(accountIds);
       return JSON.stringify(records, null, 2);
+    });
+  },
+
+  async saveQrlWallet(
+    accountId: string,
+    password: string,
+    qrl: QrlWalletMaterial,
+  ): Promise<void> {
+    if (!password.trim()) throw new Error("A wallet password is required.");
+    return serializeOperation(async () => {
+      const normalized = normalizeAccountId(accountId);
+      const stored = await readEncryptedAccount(normalized);
+      if (!stored) throw new Error("Wallet account was not found.");
+      const payload = await loadAccount(normalized, password);
+      if (!payload) throw new Error("Unable to unlock the wallet.");
+      if (payload.networks?.QRL) {
+        throw new Error("This account already has a QRL wallet.");
+      }
+      const updated: WalletPayload = {
+        ...payload,
+        networks: {
+          ...payload.networks,
+          QRL: qrl,
+        },
+      };
+      await storage.setItem(stored.key, await encryptPayload(updated, password));
+    });
+  },
+
+  async reserveQrlOts(
+    accountId: string,
+    password: string,
+    nodeNextOtsIndex: number,
+  ): Promise<QrlWalletMaterial> {
+    if (!password.trim()) throw new Error("A wallet password is required.");
+    if (!Number.isInteger(nodeNextOtsIndex) || nodeNextOtsIndex < 0) {
+      throw new Error("The QRL node returned an invalid OTS index.");
+    }
+    return serializeOperation(async () => {
+      const normalized = normalizeAccountId(accountId);
+      const stored = await readEncryptedAccount(normalized);
+      if (!stored) throw new Error("Wallet account was not found.");
+      const payload = await loadAccount(normalized, password);
+      const qrl = payload?.networks?.QRL;
+      if (!payload || !qrl) {
+        throw new Error("The QRL wallet is unavailable.");
+      }
+      const index = Math.max(qrl.nextOtsIndex, nodeNextOtsIndex);
+      if (index >= 2 ** qrl.height) {
+        throw new Error("This QRL wallet has exhausted its XMSS signatures.");
+      }
+      const reservation: QrlReservation = {
+        index,
+        createdAt: new Date().toISOString(),
+        status: "reserved",
+      };
+      const updatedQrl: QrlWalletMaterial = {
+        ...qrl,
+        nextOtsIndex: index + 1,
+        reservations: [
+          ...qrl.reservations,
+          reservation,
+        ].slice(-32),
+      };
+      const updated: WalletPayload = {
+        ...payload,
+        networks: {
+          ...payload.networks,
+          QRL: updatedQrl,
+        },
+      };
+      await storage.setItem(stored.key, await encryptPayload(updated, password));
+      return updatedQrl;
+    });
+  },
+
+  async updateQrlReservation(
+    accountId: string,
+    password: string,
+    index: number,
+    update: Pick<QrlReservation, "transactionHash" | "status">,
+  ): Promise<void> {
+    if (!password.trim()) throw new Error("A wallet password is required.");
+    return serializeOperation(async () => {
+      const normalized = normalizeAccountId(accountId);
+      const stored = await readEncryptedAccount(normalized);
+      if (!stored) throw new Error("Wallet account was not found.");
+      const payload = await loadAccount(normalized, password);
+      const qrl = payload?.networks?.QRL;
+      if (!payload || !qrl) {
+        throw new Error("The QRL wallet is unavailable.");
+      }
+      const reservations = qrl.reservations.map((reservation) =>
+        reservation.index === index
+          ? { ...reservation, ...update }
+          : reservation,
+      );
+      if (!qrl.reservations.some((reservation) => reservation.index === index)) {
+        throw new Error("The QRL OTS reservation was not found.");
+      }
+      const updated: WalletPayload = {
+        ...payload,
+        networks: {
+          ...payload.networks,
+          QRL: {
+            ...qrl,
+            reservations,
+          },
+        },
+      };
+      await storage.setItem(stored.key, await encryptPayload(updated, password));
     });
   },
 

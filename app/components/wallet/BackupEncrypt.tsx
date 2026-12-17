@@ -29,9 +29,8 @@ function readBackupHistory(): BackupHistoryEntry[] {
 
 async function exportLocalStorage(
   password: string,
-  exportVersion: 2 | 3,
 ): Promise<void> {
-  const json = await SecureWallet.exportBackup(password, exportVersion);
+  const json = await SecureWallet.exportBackup(password, 4);
   const parsed = JSON.parse(json) as Record<string, string>;
   const accountCount = Object.keys(parsed).filter(
     key => key.startsWith("encryptedMnemonic:") &&
@@ -62,7 +61,6 @@ const BackupEncrypt: React.FC<{
   const [password, setPassword] = React.useState("");
   const [importing, setImporting] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
-  const [exportV2, setExportV2] = React.useState(false);
   const [backupHistory, setBackupHistory] = React.useState<BackupHistoryEntry[]>([]);
 
   React.useEffect(() => {
@@ -81,6 +79,7 @@ const BackupEncrypt: React.FC<{
     const file = e.target.files?.[0];
     if (!file) return;
     setImporting(true);
+    setImportStatus("Decrypting and restoring the backup...");
     try {
       const contents = await file.text();
       if (!contents.trim()) throw new Error("The selected backup file is empty.");
@@ -114,11 +113,15 @@ const BackupEncrypt: React.FC<{
           <div className="mb-2 flex items-center justify-between gap-3">
             <h2 className="text-sm font-medium">Export Encrypted Wallet Backup</h2>
             <span className="rounded-full border border-gray-300 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-gray-500 dark:border-gray-700 dark:text-gray-400">
-              Nopewallet · v3
+              Nopewallet · v4
             </span>
           </div>
           <p className='text-[10px] mb-2'>
-            The backup contains only encrypted wallet records and account metadata, not WebAuthn credentials.
+            The backup contains only encrypted wallet records and account names.
+            Last-opened metadata, balances, public addresses, and WebAuthn credentials
+            are not exported.
+            Export waits until every account has verified QRL recovery material, so
+            restoring the same backup must reproduce the same QRL address.
             Restore it on another browser and unlock with the same wallet password.<br className='hidden md:block'/>
             If you forget the encryption password, the backup cannot be recovered.
           </p>
@@ -127,12 +130,9 @@ const BackupEncrypt: React.FC<{
             try {
               await exportLocalStorage(
                 currentPassword || "",
-                exportV2 ? 2 : 3,
               );
               setImportStatus(
-                exportV2
-                  ? "Export successful. A v2-compatible encrypted backup was downloaded."
-                  : "Export successful. A v3 envelope-encrypted backup was downloaded.",
+                "Export successful. A v4 multi-network encrypted backup was downloaded.",
               );
               setBackupHistory(readBackupHistory());
             } catch (error) {
@@ -147,19 +147,6 @@ const BackupEncrypt: React.FC<{
               ? <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Preparing backup...</>
               : "Export Browser Backup"}
           </Button>
-          <label className="mt-3 flex items-start gap-2 text-xs text-gray-600 dark:text-gray-300">
-            <input
-              type="checkbox"
-              checked={exportV2}
-              onChange={event => setExportV2(event.target.checked)}
-              className="mt-0.5"
-              disabled={exporting}
-            />
-            <span>
-              Export a v2-compatible backup for older installed versions.
-              New backups use v3 envelope encryption by default.
-            </span>
-          </label>
           <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
             <p className="font-medium">Keep an offline copy of every recovery phrase.</p>
             <p className="mt-1 text-gray-600 dark:text-gray-300">

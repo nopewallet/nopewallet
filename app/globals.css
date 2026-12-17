@@ -2085,3 +2085,32 @@
     border-radius: 0;
   }
 }
+.wallet-switching-indicator {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(8, 12, 20, 0.28);
+  backdrop-filter: blur(2px);
+  pointer-events: none;
+}
+
+.wallet-switching-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.94);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  color: #f8fafc;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.dark .wallet-switching-card {
+  border-color: rgba(148, 163, 184, 0.32);
+}

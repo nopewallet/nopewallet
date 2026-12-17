@@ -93,7 +93,7 @@ export default function Home() {
               <div className="wallet-home-hero-copy">
                 <div className="wallet-home-badge">
                   <ShieldCheck size={14} />
-                  Open source · Self-custody · Browser native
+                  Open source · Self-custody · Post-quantum ready
                 </div>
                 <h1>
                   Your crypto.
@@ -102,7 +102,8 @@ export default function Home() {
                 </h1>
                 <p>
                   A secure, open-source multi-chain wallet that runs entirely in your browser.
-                  Your keys remain encrypted on your device—never on a NopeWallet server.
+                  Your keys remain encrypted on your device, with native Algorand support and
+                  XMSS-based post-quantum protection for QRL.
                 </p>
                 <div className="wallet-home-actions">
                   <button onClick={() => setShowIntro(false)} className="wallet-home-primary">
@@ -120,8 +121,8 @@ export default function Home() {
                 </div>
                 <div className="wallet-home-proof">
                   <span><KeyRound size={15} /> Private keys stay local</span>
-                  <span><Globe2 size={15} /> 8 supported networks</span>
-                  <span><FileTerminal size={15} /> Auditable source</span>
+                  <span><Globe2 size={15} /> 10 supported networks</span>
+                  <span><ShieldCheck size={15} /> Post-quantum QRL</span>
                 </div>
               </div>
               <div className="wallet-home-product" aria-hidden="true">
@@ -149,6 +150,8 @@ export default function Home() {
                       ["/cryptos/bitcoin-btc-logo.svg", "Bitcoin", "$14,240.80"],
                       ["/cryptos/ethereum-eth-logo.svg", "Ethereum", "$7,184.22"],
                       ["/cryptos/solana-sol-logo.svg", "Solana", "$3,435.40"],
+                      ["/cryptos/algorand-algo-logo.svg", "Algorand", "$1,240.16"],
+                      ["/cryptos/qrl-logo.svg", "QRL", "$642.31"],
                     ].map(([icon, name, value]) => (
                       <div key={name}>
                         <img src={icon} alt="" />
@@ -200,6 +203,50 @@ export default function Home() {
               </div>
             </section>
 
+            <section className="wallet-home-section wallet-home-features">
+              <div className="wallet-home-section-heading">
+                <span className="wallet-home-kicker">Network capabilities</span>
+                <h2>Post Quantum Ready</h2>
+                <p>Algorand and QRL are supported as first-class self-custodial networks.</p>
+              </div>
+              <div className="wallet-home-feature-grid">
+                <article className="wallet-home-feature-card wallet-home-feature-large">
+                  <div className="wallet-home-feature-icon">
+                    <img src="/cryptos/algorand-algo-logo.svg" alt="" className="h-6 w-6" />
+                  </div>
+                  <span className="wallet-home-feature-number">ALGO</span>
+                  <h3>Algorand support</h3>
+                  <p>
+                    Derive an Algorand address, view live balances and portfolio value,
+                    receive funds, and sign payments locally with the network&apos;s
+                    Ed25519 account model.
+                  </p>
+                </article>
+                <article className="wallet-home-feature-card">
+                  <div className="wallet-home-feature-icon">
+                    <img src="/cryptos/qrl-logo.svg" alt="" className="h-6 w-6" />
+                  </div>
+                  <span className="wallet-home-feature-number">QRL</span>
+                  <h3>Quantum Resistant Ledger</h3>
+                  <p>
+                    Independent QRL recovery material, XMSS signing, encrypted
+                    OTS-state tracking, live balances, receive addresses, and safe
+                    transaction broadcasting are handled inside NopeWallet.
+                  </p>
+                </article>
+                <article className="wallet-home-feature-card">
+                  <div className="wallet-home-feature-icon"><ShieldCheck size={24} /></div>
+                  <span className="wallet-home-feature-number">PQC</span>
+                  <h3>Post-quantum security</h3>
+                  <p>
+                    QRL uses hash-based XMSS signatures. NopeWallet reserves every
+                    one-time signature index before signing, so a used key is never
+                    reused after an uncertain or failed attempt.
+                  </p>
+                </article>
+              </div>
+            </section>
+
             {/* Why we built Nopewallet Section */}
             <section className="wallet-home-section wallet-home-story">
               <div className="wallet-home-story-copy">
@@ -208,7 +255,7 @@ export default function Home() {
                 <p>
                       We are working on <a href="https://paynope.com" target="_blank" rel="noopener noreferrer" className="text-blue-300">Paynope</a>, a crypto payment gateway, and found it challenging to find a simple, secure, and open-source web wallet that we could easily integrate into our platform.
                       Most existing wallets were either too complex, had backend dependencies, or lacked transparency.
-                      This motivated us to create Nopewallet, a wallet that meets our needs and can be used by others as well. We 
+                      This motivated us to create Nopewallet, a wallet that meets our needs and can be used by others as well. We
                       have open-sourced the project to contribute to the community and promote secure, user-controlled asset management.
                 </p>
                 <a href="https://github.com/nopewallet/nopewallet" target="_blank" rel="noopener noreferrer" className="wallet-home-text-link">

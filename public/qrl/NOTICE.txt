@@ -1,0 +1,10 @@
+web-libjsqrl.js and web-libjsqrl.wasm are vendored without modification from
+the official qrllib npm package, version 1.3.2.
+
+Package: https://www.npmjs.com/package/qrllib
+Source: https://github.com/theQRL/qrllib
+License: MIT (see LICENSE)
+
+SHA-256:
+web-libjsqrl.js   0ad67fe41ed3ad154d16da93252861d47467638ccdad6a48578a535de4e8289e
+web-libjsqrl.wasm 46924c1fd205fc80f01dea7414f50897978572d3df96b50a52ec159f0c6dda45

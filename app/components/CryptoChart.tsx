@@ -11,6 +11,7 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { ArrowDownRight, ArrowUpRight, Loader2 } from "lucide-react";
+import { NETWORKS, isNetworkSymbol } from "@/lib/networks";
 
 const RANGE_OPTIONS = [
   { label: "1H", value: 3600 },
@@ -18,17 +19,6 @@ const RANGE_OPTIONS = [
   { label: "1D", value: 86400 },
   { label: "1W", value: 604800 },
 ] as const;
-
-const cryptoNames: Record<string, string> = {
-  SOL: "solana",
-  BTC: "bitcoin",
-  ETH: "ethereum",
-  TRX: "tron",
-  BNB: "binancecoin",
-  AVAX: "avalanche",
-  BASE: "base",
-  POL: "polygon",
-};
 
 function formatPrice(value: number) {
   const decimals = value < 1 ? 4 : value < 100 ? 2 : 2;
@@ -51,7 +41,9 @@ export default function CryptoChart({ cryptoId }: { cryptoId: string }) {
   const [range, setRange] = useState<number>(RANGE_OPTIONS[2].value);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const cryptoName = cryptoNames[cryptoId] || cryptoId;
+  const cryptoName = isNetworkSymbol(cryptoId)
+    ? NETWORKS[cryptoId].chartName
+    : cryptoId;
 
   useEffect(() => {
     let active = true;

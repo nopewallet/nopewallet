@@ -20,6 +20,21 @@ import { SecureWallet } from "./secureWallet";
 import { TronWeb } from "tronweb";
 import { derivePath } from "ed25519-hd-key";
 import WalletQRScanner from "./QRScanner";
+import {
+  deriveAlgorandAccount,
+  isValidAlgorandAddress,
+  signAlgorandPayment,
+} from "@/lib/algorand";
+import {
+  isValidQrlAddress,
+  qrlAmountToShor,
+  signQrlTransaction,
+} from "@/lib/qrlWallet";
+import {
+  explorerAddress,
+  networkIcon,
+  networkName,
+} from "@/lib/networks";
 
 import {
   Shield,
@@ -88,17 +103,6 @@ export type WalletToken = {
   decimals: number;
   contractAddress: string;
   usd?: number;
-};
-
-const NETWORK_NAMES: Record<string, string> = {
-  BTC: "Bitcoin",
-  ETH: "Ethereum",
-  BNB: "BNB Smart Chain",
-  AVAX: "Avalanche C-Chain",
-  SOL: "Solana",
-  TRX: "Tron",
-  BASE: "Base",
-  POL: "Polygon",
 };
 
 interface Props {
@@ -174,6 +178,10 @@ export default function SendCrypto({
       const child = root.derivePath("m/44'/195'/0'/0/0");
       const privateKey = Buffer.from(child.privateKey!).toString("hex");
       return privateKey;
+    }
+
+    if (chain === "ALGO") {
+      return deriveAlgorandAccount(seed.toString("hex"));
     }
 
     throw new Error("Unsupported chain in derivation: " + chain);
@@ -563,6 +571,238 @@ export default function SendCrypto({
     return broadcast.txid;
   }
 
+  async function sendAlgorand() {
+    if (!isValidAlgorandAddress(recipient)) {
+      throw new Error("Invalid Algorand recipient address.");
+    }
+    const seed = await bip39.mnemonicToSeed(mnemonic);
+    const account = deriveAlgorandAccount(seed.toString("hex"));
+    try {
+      if (account.address !== fromAddress) {
+        throw new Error("The unlocked wallet does not match the sending address.");
+      }
+      const [paramsResponse, accountResponse] = await Promise.all([
+        fetch("/api/algorand", { cache: "no-store" }),
+        fetch(`/api/algorand?address=${encodeURIComponent(fromAddress)}`, {
+          cache: "no-store",
+        }),
+      ]);
+      const [params, accountState] = await Promise.all([
+        readApiResponse(paramsResponse, "Algorand transaction parameters failed"),
+        readApiResponse(accountResponse, "Algorand balance lookup failed"),
+      ]);
+      if (!paramsResponse.ok || !accountResponse.ok) {
+        throw new Error(
+          typeof params.error === "string"
+            ? params.error
+            : typeof accountState.error === "string"
+              ? accountState.error
+              : "Algorand network is unavailable.",
+        );
+      }
+      if (
+        typeof params.fee !== "number" ||
+        typeof params.minFee !== "number" ||
+        typeof params.firstRound !== "number" ||
+        typeof params.lastRound !== "number" ||
+        typeof params.genesisHash !== "string" ||
+        typeof params.genesisId !== "string" ||
+        typeof accountState.balanceMicroAlgos !== "number" ||
+        typeof accountState.minimumBalanceMicroAlgos !== "number"
+      ) {
+        throw new Error("Algorand returned invalid network data.");
+      }
+      const fee = BigInt(Math.floor(params.fee));
+      const minimumBalance = BigInt(Math.floor(accountState.minimumBalanceMicroAlgos));
+      const chainBalance = BigInt(Math.floor(accountState.balanceMicroAlgos));
+      const wantsMax = amount === "max" || amount === balance.toString();
+      let microAlgos: bigint;
+      if (wantsMax) {
+        microAlgos = chainBalance - minimumBalance - fee;
+      } else {
+        if (!/^\d+(?:\.\d{1,6})?$/.test(amount)) {
+          throw new Error("Invalid ALGO amount. Algorand supports up to 6 decimal places.");
+        }
+        const [whole, fraction = ""] = amount.split(".");
+        microAlgos = BigInt(whole) * 1_000_000n
+          + BigInt(fraction.padEnd(6, "0") || "0");
+      }
+      if (
+        microAlgos <= 0n ||
+        chainBalance < microAlgos + fee ||
+        chainBalance - microAlgos - fee < minimumBalance
+      ) {
+        throw new Error("Insufficient ALGO for the transfer, minimum balance, and network fee.");
+      }
+      const signed = signAlgorandPayment({
+        account,
+        recipient,
+        microAlgos,
+        suggestedParams: {
+          fee: Number(fee),
+          minFee: params.minFee,
+          firstRound: params.firstRound,
+          lastRound: params.lastRound,
+          genesisHash: params.genesisHash,
+          genesisId: params.genesisId,
+        },
+      });
+      const response = await fetch("/api/algorand", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          signedTransaction: btoa(String.fromCharCode(...signed)),
+        }),
+      });
+      const data = await readApiResponse(response, "Algorand send failed");
+      if (!response.ok || typeof data.txid !== "string") {
+        throw new Error(
+          typeof data.error === "string" ? data.error : "Algorand send failed.",
+        );
+      }
+      return data.txid;
+    } finally {
+      account.secretKey.fill(0);
+      account.publicKey.fill(0);
+      seed.fill(0);
+    }
+  }
+
+  async function sendQrl(): Promise<string> {
+    if (!isValidQrlAddress(recipient)) {
+      throw new Error("Invalid QRL recipient address.");
+    }
+    if (!navigator.locks) {
+      throw new Error("This browser cannot safely coordinate QRL one-time signatures.");
+    }
+    return navigator.locks.request(`nopewallet:qrl:${fromAddress}`, async () => {
+      const wallet = await SecureWallet.loadWallet(accountId, masterPassword);
+      const qrl = wallet?.networks?.QRL;
+      if (!qrl || qrl.address !== fromAddress) {
+        throw new Error("The unlocked QRL wallet does not match the sending address.");
+      }
+      const stateResponse = await fetch(
+        `/api/qrl?address=${encodeURIComponent(fromAddress)}`,
+        { cache: "no-store" },
+      );
+      const state = await readApiResponse(stateResponse, "QRL balance lookup failed");
+      if (
+        !stateResponse.ok ||
+        typeof state.balanceShor !== "string" ||
+        typeof state.nextOtsIndex !== "number" ||
+        state.otsFound !== true ||
+        typeof state.feeShor !== "string"
+      ) {
+        throw new Error(
+          typeof state.error === "string"
+            ? state.error
+            : "QRL network returned invalid account state.",
+        );
+      }
+      const balanceShor = BigInt(state.balanceShor);
+      const feeShor = BigInt(state.feeShor);
+      const amountShor = amount === "max" || amount === balance.toString()
+        ? balanceShor - feeShor
+        : qrlAmountToShor(amount);
+      if (amountShor <= 0n || amountShor + feeShor > balanceShor) {
+        throw new Error("Insufficient QRL for the transfer and network fee.");
+      }
+      const prepareResponse = await fetch("/api/qrl", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "prepare",
+          sender: fromAddress,
+          recipient,
+          amountShor: amountShor.toString(),
+          feeShor: feeShor.toString(),
+          publicKeyHex: qrl.publicKey,
+        }),
+      });
+      const prepared = await readApiResponse(
+        prepareResponse,
+        "QRL transaction preparation failed",
+      );
+      if (
+        !prepareResponse.ok ||
+        typeof prepared.transaction !== "string" ||
+        typeof prepared.hashable !== "string"
+      ) {
+        throw new Error(
+          typeof prepared.error === "string"
+            ? prepared.error
+            : "QRL transaction preparation failed.",
+        );
+      }
+      const reserved = await SecureWallet.reserveQrlOts(
+        accountId,
+        masterPassword,
+        state.nextOtsIndex,
+      );
+      const reservation =
+        reserved.reservations[reserved.reservations.length - 1];
+      if (!reservation) throw new Error("Unable to reserve a QRL signature index.");
+      const hashable = Uint8Array.from(
+        atob(prepared.hashable),
+        (character) => character.charCodeAt(0),
+      );
+      let signed: Awaited<ReturnType<typeof signQrlTransaction>>;
+      try {
+        signed = await signQrlTransaction({
+          hexSeed: qrl.hexSeed,
+          otsIndex: reservation.index,
+          hashable,
+        });
+      } catch (error) {
+        throw new Error(
+          `${error instanceof Error ? error.message : "QRL signing failed."} OTS index ${reservation.index} remains reserved and will not be reused.`,
+        );
+      } finally {
+        hashable.fill(0);
+      }
+      const broadcastResponse = await fetch("/api/qrl", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "broadcast",
+          transaction: prepared.transaction,
+          signatureHex: signed.signatureHex,
+          transactionHashHex: signed.transactionHashHex,
+        }),
+      });
+      const broadcast = await readApiResponse(
+        broadcastResponse,
+        "QRL broadcast failed",
+      );
+      if (!broadcastResponse.ok || typeof broadcast.txid !== "string") {
+        const error =
+          typeof broadcast.error === "string"
+            ? broadcast.error
+            : "QRL broadcast failed.";
+        throw new Error(
+          `${error} OTS index ${reservation.index} remains reserved and will not be reused.`,
+        );
+      }
+      try {
+        await SecureWallet.updateQrlReservation(
+          accountId,
+          masterPassword,
+          reservation.index,
+          {
+            status: "submitted",
+            transactionHash: broadcast.txid,
+          },
+        );
+      } catch (error) {
+        console.warn("QRL broadcast succeeded but reservation status could not be saved.", error);
+        setSendNotice(
+          "The QRL transaction was submitted, but its local status record could not be updated. Do not resend it.",
+        );
+      }
+      return broadcast.txid;
+    });
+  }
+
   // ----------------------------------------
   // MASTER SEND FUNCTION
   // ----------------------------------------
@@ -595,6 +835,10 @@ export default function SendCrypto({
       } else if (chain === "TRX") {
         const pk = await derivePrivateKey();
         resultTxid = await sendTron(pk as string);
+      } else if (chain === "ALGO") {
+        resultTxid = await sendAlgorand();
+      } else if (chain === "QRL") {
+        resultTxid = await sendQrl();
       } else {
         throw new Error("Unsupported chain for sending.");
       }
@@ -662,16 +906,7 @@ export default function SendCrypto({
                 src={
                   token?.symbol.toUpperCase() === "USDT"
                     ? "/cryptos/tether-usdt-logo.svg"
-                    : {
-                      BTC: "/cryptos/bitcoin-btc-logo.svg",
-                      ETH: "/cryptos/ethereum-eth-logo.svg",
-                      BNB: "/cryptos/bnb-bnb-logo.svg",
-                      AVAX: "/cryptos/avalanche-avax-logo.svg",
-                      SOL: "/cryptos/solana-sol-logo.svg",
-                      TRX: "/cryptos/tron.svg",
-                      BASE: "/cryptos/base-logo.svg",
-                      POL: "/cryptos/polygon-matic-logo.svg",
-                    }[chain] || "/cryptos/walletconnect-icon.svg"
+                    : networkIcon(chain)
                 }
                 alt={assetSymbol}
                 title={assetSymbol}
@@ -681,7 +916,7 @@ export default function SendCrypto({
             <div>
               <div className="align-middle text-lg font-semibold">Send {assetSymbol}</div>
               <div className="text-[11px] text-gray-500">
-                Network: {NETWORK_NAMES[chain] || chain}
+                Network: {networkName(chain)}
               </div>
             </div>
           </div>
@@ -709,11 +944,11 @@ export default function SendCrypto({
           <>
             {token && (
               <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
-                This is a contract token on <strong>{NETWORK_NAMES[chain] || chain}</strong>.
+                This is a contract token on <strong>{networkName(chain)}</strong>.
                 The recipient wallet must support this exact network. Sending {token.symbol} on the wrong network may result in permanent loss.
               </div>
             )}
-            {token && NETWORK_NAMES[chain] === "Tron" && (
+            {token && chain === "TRX" && (
               <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200">
                 The gas fees for TRON network are very high. If your wallet has not enough energy, the transaction will fail and your TRX will be lost.
               </div>
@@ -756,13 +991,7 @@ export default function SendCrypto({
                   disabled={loading || waiting}
                 />
                 <span className="text-xs text-gray-600 whitespace-nowrap">
-                  {["ETH", "BNB", "AVAX", "BASE", "POL"].includes(chain)
-                    ? assetSymbol
-                    : chain === "SOL"
-                      ? assetSymbol
-                      : chain === "TRX"
-                        ? assetSymbol
-                        : ""}
+                  {assetSymbol}
                 </span>
               </div>
               <div className="flex flex-wrap gap-2 mt-2">
@@ -813,14 +1042,7 @@ export default function SendCrypto({
                 </Button>
               </div>
               <div className="text-xs text-gray-500 mt-1">
-                Balance: {balance}{" "}
-                {["ETH", "BNB", "AVAX", "BASE", "POL"].includes(chain)
-                  ? assetSymbol
-                  : chain === "SOL"
-                    ? assetSymbol
-                    : chain === "TRX"
-                      ? assetSymbol
-                      : ""}
+                Balance: {balance} {assetSymbol}
               </div>
             </div>
           </>
@@ -842,13 +1064,7 @@ export default function SendCrypto({
               <span className="font-semibold text-gray-700">Amount:</span>
               <span className="font-mono text-green-700">
                 {amount}{" "}
-                {["ETH", "BNB", "AVAX", "BASE", "POL"].includes(chain)
-                  ? assetSymbol
-                  : chain === "SOL"
-                    ? assetSymbol
-                    : chain === "TRX"
-                      ? assetSymbol
-                      : ""}
+                {assetSymbol}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -867,25 +1083,7 @@ export default function SendCrypto({
                 asChild
               >
                 <a
-                  href={
-                    chain === "BTC"
-                      ? `https://www.blockchain.com/btc/address/${fromAddress}`
-                      : chain === "ETH"
-                        ? `https://etherscan.io/address/${fromAddress}`
-                        : chain === "BNB"
-                          ? `https://bscscan.com/address/${fromAddress}`
-                          : chain === "TRX"
-                            ? `https://tronscan.org/#/address/${fromAddress}`
-                            : chain === "SOL"
-                              ? `https://solscan.io/account/${fromAddress}`
-                              : chain === "AVAX"
-                                ? `https://cchain.explorer.avax.network/address/${fromAddress}/transactions`
-                                : chain === "BASE"
-                                  ? `https://basescan.org/address/${fromAddress}`
-                                  : chain === "POL"
-                                    ? `https://polygonscan.com/address/${fromAddress}`
-                                    : "#"
-                  }
+                  href={explorerAddress(chain, fromAddress)}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
