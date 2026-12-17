@@ -116,7 +116,7 @@ export default function Home() {
                     rel="noopener noreferrer"
                     className="wallet-home-secondary"
                   >
-                    <Github size={18} /> Explore the code
+                    <Github size={18} /> V4 on GitHub
                   </a>
                 </div>
                 <div className="wallet-home-proof">
